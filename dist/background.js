@@ -125,6 +125,7 @@ function getTabEntry(tabId) {
 }
 
 function learn(host, names, tabId) {
+    if (!names.length) return Promise.resolve();
     const cleanNames = F.cleanNameList(names.filter(n => typeof n === "string").slice(0, 24));
     if (!cleanNames.length) return Promise.resolve();
 

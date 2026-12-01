@@ -93,7 +93,7 @@
         winCount: 0,
         fontCount: -1,
         bodyCat: null,
-        lastCss: null,
+        lastCssSig: "",
         lastReport: null,
         lastReportAt: 0
     });
@@ -129,19 +129,27 @@
         try {
             const cur = document.adoptedStyleSheets, len = cur.length;
             if (len >= 2 && cur[len - 2] === baseSink.sheet && cur[len - 1] === siteSink.sheet) return;
-            document.adoptedStyleSheets = [...cur.filter(s => !ourSheets.has(s)), baseSink.sheet, siteSink.sheet];
+            const next = [];
+            for (let i = 0; i < len; i++) if (!ourSheets.has(cur[i])) next.push(cur[i]);
+            next.push(baseSink.sheet, siteSink.sheet);
+            document.adoptedStyleSheets = next;
         }
         catch { baseSink.sheet = siteSink.sheet = null; }
     }
+
+    const _prevFaces = new Set();
 
     // Constructed CSSStyleSheet updates populate document.fonts synchronously; tag them so readPageFaces() skips them
     function trackOwnFaces(fn) {
         const fonts = document.fonts;
         if (!fonts || typeof fonts.forEach !== "function") { fn(); return; }
-        const prev = new Set();
-        fonts.forEach(f => prev.add(f));
-        fn();
-        fonts.forEach(f => { if (!prev.has(f)) page.ourFaces.add(f); });
+        _prevFaces.clear();
+        try {
+            fonts.forEach(f => _prevFaces.add(f));
+            fn();
+            fonts.forEach(f => { if (!_prevFaces.has(f)) page.ourFaces.add(f); });
+        }
+        finally { _prevFaces.clear(); }
         if (st && st.fontCount >= 0) st.fontCount = fonts.size;
     }
 
@@ -252,7 +260,7 @@
 
         for (let i = 0; i < limit; i++) {
             const prop = style[i];
-            if (!prop.startsWith("--") || !SAFE_VAR_PROP.test(prop)) continue;
+            if (prop.charCodeAt(0) !== 45 || prop.charCodeAt(1) !== 45 || !SAFE_VAR_PROP.test(prop)) continue;
             const value = style.getPropertyValue(prop).trim();
             if (!value || value.length > 500 || value.includes("(") || !F.looksLikeFontStack(value, prop)) continue;
 
@@ -262,7 +270,7 @@
             registerNames(a, defer);
             if (!defer) decls += `${prop}:${familyOf(a.cat)}!important;`;
         }
-        if (decls && !/^:host\b|^:(?:where|is)\(\s*:host\b/i.test(sel)) st.vars.push(`${sel}{${decls}}`);
+        if (decls && (!sel.includes(":host") || !/^:host\b|^:(?:where|is)\(\s*:host\b/i.test(sel))) st.vars.push(`${sel}{${decls}}`);
     }
 
     function addVarSel(sel) {
@@ -277,13 +285,20 @@
         else st.varSelsOverflow = true;
     }
 
+    function resolveRuleSel(rule, parentSel) {
+        const sel = rule.selectorText;
+        return parentSel && sel && sel.includes("&") && sel.length + parentSel.length < LIMITS.selectorLen
+            ? sel.replaceAll("&", `:is(${parentSel})`)
+            : sel;
+    }
+
     function onStyleRule(rule, parentSel) {
-        let sel = rule.selectorText;
-        if (sel && sel.includes("&") && parentSel && sel.length + parentSel.length < LIMITS.selectorLen) {
-            sel = sel.replaceAll("&", `:is(${parentSel})`);
-        }
         const style = rule.style;
         const ff = style.fontFamily;
+        const f = ff ? "" : style.font;
+        if (!ff && !style.length && (!f || !f.includes("var("))) return "";
+
+        const sel = resolveRuleSel(rule, parentSel);
         if (ff) {
             if (ff.includes("var(")) addVarSel(sel);
             const a = analyze(ff);
@@ -299,13 +314,18 @@
                 }
             }
         }
-        else if ((style.font && style.font.includes("var(")) ||
-            (!ff && !style.font && style.length >= 12 &&
+        else if ((f && f.includes("var(")) ||
+            (!f && style.length >= 12 &&
                 (rule.styleMap ? rule.styleMap.has("font-family") : typeof style.cssText === "string" && style.cssText.includes("font-family:")))) {
             addVarSel(sel);
         }
 
-        if (sel && VAR_SCOPE.test(sel)) overrideCustomProps(style, sel);
+        if (sel && style.length) {
+            const c0 = sel.charCodeAt(0);
+            if ((c0 === 58 || c0 === 104 || c0 === 98 || c0 === 72 || c0 === 66) && VAR_SCOPE.test(sel)) {
+                overrideCustomProps(style, sel);
+            }
+        }
         return sel;
     }
 
@@ -314,14 +334,14 @@
         budget.rules++;
 
         if (isRule(rule, CStyle, 1)) {
-            const resolved = onStyleRule(rule, parentSel);
+            let resolved = onStyleRule(rule, parentSel);
             let nested = null;
             if (depth < 6) { try { nested = rule.cssRules; } catch {} }
             if (nested && nested.length) {
+                if (!resolved) resolved = resolveRuleSel(rule, parentSel);
                 const nextParent = safeSelector(resolved) && !resolved.includes("&") ? resolved : "";
-                for (const child of nested) {
-                    if (budget.rules >= LIMITS.rulesPerScan) break;
-                    scanRule(child, rule, depth + 1, budget, nextParent);
+                for (let i = 0, len = nested.length; i < len && budget.rules < LIMITS.rulesPerScan; i++) {
+                    scanRule(nested[i], rule, depth + 1, budget, nextParent);
                 }
             }
         }
@@ -335,9 +355,8 @@
             let nested = null;
             try { nested = rule.cssRules; } catch {}
             if (nested) {
-                for (const child of nested) {
-                    if (budget.rules >= LIMITS.rulesPerScan) break;
-                    scanRule(child, rule, depth + 1, budget, parentSel);
+                for (let i = 0, len = nested.length; i < len && budget.rules < LIMITS.rulesPerScan; i++) {
+                    scanRule(nested[i], rule, depth + 1, budget, parentSel);
                 }
             }
         }
@@ -362,17 +381,20 @@
         return i > start;
     }
 
-    function scanLists(root) {
+    function scanList(list, budget) {
+        if (!list) return false;
         let changed = false;
-        const budget = { sheets: 0, rules: 0, seen: new WeakSet() };
-        for (const list of [root.styleSheets, root.adoptedStyleSheets]) {
-            if (!list) continue;
-            for (const sheet of list) {
-                if (budget.sheets >= LIMITS.sheetsPerScan || budget.rules >= LIMITS.rulesPerScan) return changed;
-                if (scanSheet(sheet, 0, budget)) changed = true;
-            }
+        for (let i = 0, len = list.length; i < len; i++) {
+            if (budget.sheets >= LIMITS.sheetsPerScan || budget.rules >= LIMITS.rulesPerScan) break;
+            if (scanSheet(list[i], 0, budget)) changed = true;
         }
         return changed;
+    }
+
+    function scanLists(root) {
+        const budget = { sheets: 0, rules: 0, seen: new WeakSet() };
+        const a = scanList(root.styleSheets, budget);
+        return scanList(root.adoptedStyleSheets, budget) || a;
     }
 
     function scanShadowRoot(sr) {
@@ -382,15 +404,25 @@
     }
 
     function deleteFontFaces() {
-        const byParent = new Map(), kept = [];
-        for (const entry of st.faceRules) {
+        const len = st.faceRules.length;
+        if (!len) return;
+        let byParent = null, kept = null;
+        for (let i = 0; i < len; i++) {
+            const entry = st.faceRules[i];
             let family;
-            try { family = norm(unquote(entry.rule.style.getPropertyValue("font-family"))); } catch { kept.push(entry); continue; }
-            if (!st.faces.has(family) && !cfg.preFaces.has(family)) { kept.push(entry); continue; }
+            try { family = norm(unquote(entry.rule.style.getPropertyValue("font-family"))); }
+            catch { if (kept) kept.push(entry); continue; }
+            if (!st.faces.has(family) && !cfg.preFaces.has(family)) {
+                if (kept) kept.push(entry);
+                continue;
+            }
+            if (!kept) kept = i ? st.faceRules.slice(0, i) : [];
+            if (!byParent) byParent = new Map();
             let targets = byParent.get(entry.parent);
             if (!targets) byParent.set(entry.parent, (targets = new Set()));
             targets.add(entry.rule);
         }
+        if (!byParent) return;
         st.faceRules = kept;
 
         for (const [parent, targets] of byParent) {
@@ -406,7 +438,7 @@
             }
             catch {}
         }
-        if (byParent.size && document.fonts && st && st.fontCount >= 0) st.fontCount = document.fonts.size;
+        if (document.fonts && st && st.fontCount >= 0) st.fontCount = document.fonts.size;
     }
 
     // -----------------------------------------------------------------------------------------------------------------
@@ -435,42 +467,48 @@
 
         st.fontsDirty = false;
         st.fontCount = fonts.size;
-        const batch = [];
-        let changed = false, scanned = 0;
+        let batch = null, changed = false, scanned = 0;
 
         fonts.forEach(f => {
             if (++scanned > LIMITS.pageFaces * 2 || page.ourFaces.has(f) || st.seenFaces.has(f) || f.status === "loading") return;
             st.seenFaces.add(f);
-            batch.push(f);
+            (batch || (batch = [])).push(f);
         });
+        if (!batch) return false;
 
-        for (const f of batch) {
+        for (let i = 0; i < batch.length; i++) {
+            const f = batch[i];
             const family = unquote(String(f.family || "")).slice(0, 200);
             const lower = norm(family);
             if (!lower) continue;
 
             const weight = String(f.weight || "").slice(0, 40), style = String(f.style || "").slice(0, 40), stretch = String(f.stretch || "normal").slice(0, 40);
-            const key = `${lower}|${weight}|${style}|${stretch}`;
-            const desc = { family, lower, weight, style, stretch };
+            const isJs = isJsFontFace(f, fonts);
+            const isStd = F.isStdDesc(weight, style, stretch);
 
-            if (isJsFontFace(f, fonts)) {
-                const shadows = st.ourJs.get(key);
-                if (shadows) {
-                    for (const jf of shadows) {
-                        try { fonts.delete(jf); if (typeof fonts.add === "function") fonts.add(jf); } catch {}
+            if (isJs || !isStd) {
+                const key = `${lower}|${weight}|${style}|${stretch}`;
+                let desc = null;
+                if (isJs) {
+                    const shadows = st.ourJs.get(key);
+                    if (shadows) {
+                        for (let j = 0; j < shadows.length; j++) {
+                            try { fonts.delete(shadows[j]); if (typeof fonts.add === "function") fonts.add(shadows[j]); } catch {}
+                        }
+                    }
+                    else if (st.jsFaces.size < LIMITS.pageFaces && !st.jsFaces.has(key)) {
+                        desc = { family, lower, weight, style, stretch };
+                        st.jsFaces.set(key, desc);
+                        st.syncJs = true;
+                        changed = true;
                     }
                 }
-                else if (st.jsFaces.size < LIMITS.pageFaces && !st.jsFaces.has(key)) {
-                    st.jsFaces.set(key, desc);
-                    st.syncJs = true;
-                    changed = true;
-                }
-            }
-            if (!st.faceKeys.has(key) && st.faceKeys.size < LIMITS.pageFaces * 2) {
-                st.faceKeys.add(key);
-                if (!F.isStandardFace(desc) && st.pageFaces.size < LIMITS.pageFaces) {
-                    st.pageFaces.set(key, desc);
-                    changed = true;
+                if (!isStd && !st.faceKeys.has(key) && st.faceKeys.size < LIMITS.pageFaces * 2) {
+                    st.faceKeys.add(key);
+                    if (st.pageFaces.size < LIMITS.pageFaces) {
+                        st.pageFaces.set(key, desc || { family, lower, weight, style, stretch });
+                        changed = true;
+                    }
                 }
             }
 
@@ -531,10 +569,11 @@
     }
 
     function buildBaseCss() {
-        const out = [...cfg.hintNames.map(n => faceCss(n, "mono")), wrap(F.monoDefaultsCss(cfg))];
+        const out = [];
+        for (let i = 0; i < cfg.hintNames.length; i++) out.push(faceCss(cfg.hintNames[i], "mono"));
+        out.push(wrap(F.monoDefaultsCss(cfg)));
         if (cfg.protectSel) {
-            out.push("@keyframes rme-seen{from{outline-offset:0}to{outline-offset:0}}");
-            out.push(`${F.EDITOR_PROXY}{animation:rme-seen .001s}`);
+            out.push("@keyframes rme-seen{from{outline-offset:0}to{outline-offset:0}}", `${F.EDITOR_PROXY}{animation:rme-seen .001s}`);
         }
         return out.join("\n");
     }
@@ -549,18 +588,23 @@
             const variants = isCat(cat) && !cfg.chosenLower.has(pf.lower) && F.fontFaceVariants(cat, cfg.fonts[cat].name, cfg.monoScale, pf);
             if (!variants) return;
             const fam = F.cssQuote(pf.family);
-            for (const v of variants) {
-                st.faceKeys.add(`${pf.lower}|${v.weight}|${v.style}|${v.stretch}`);
+            const addKeys = !pf._keysDone;
+            pf._keysDone = true;
+            for (let i = 0; i < variants.length; i++) {
+                const v = variants[i];
+                if (addKeys) st.faceKeys.add(`${pf.lower}|${v.weight}|${v.style}|${v.stretch}`);
                 out.push(F.faceRule(fam, v.weight, v.style, v.stretch, v.src, v.scalePct));
             }
         });
 
-        for (const cat of CATS) {
+        for (let i = 0; i < CATS.length; i++) {
+            const cat = CATS[i];
             if (!st.sel[cat].size) continue;
-            const selectors = [...st.sel[cat]].join(",");
+            let selectors = "";
+            st.sel[cat].forEach(s => { selectors = selectors ? `${selectors},${s}` : s; });
             out.push(wrap(cat === "mono" ? F.monoRule(selectors, cfg) : `${selectors}{font-family:${familyOf(cat)}!important}`));
         }
-        out.push(...st.vars);
+        for (let i = 0; i < st.vars.length; i++) out.push(st.vars[i]);
 
         if (!st.bodyCat && document.body) {
             const a = analyze(computedFamily(document.body));
@@ -572,8 +616,9 @@
 
     function rebuild() {
         const css = buildSiteCss();
-        if (css !== st.lastCss) {
-            st.lastCss = css;
+        const sig = cssSig(css);
+        if (sig !== st.lastCssSig) {
+            st.lastCssSig = sig;
             if (st.faces.size || st.pageFaces.size) trackOwnFaces(() => { siteSink.set(css); attach(); });
             else { siteSink.set(css); attach(); }
         }
@@ -615,26 +660,36 @@
         for (let n = 0, el; n < limit && (el = nextElement(cursor)); n++) fn(el);
     }
 
-    function hashPair(h1, h2, s) {
-        const cap = s.length < 512 ? s.length : 512;
-        h1 = Math.imul(h1 ^ s.length, 0x01000193);
-        h2 = Math.imul(h2 ^ s.length, 0x01000193);
-        for (let i = 0; i < cap; i++) {
+    let _h1 = 0, _h2 = 0;
+    function mixHash(s, cap = 512) {
+        const n = s.length < cap ? s.length : cap;
+        let h1 = Math.imul(_h1 ^ s.length, 0x01000193);
+        let h2 = Math.imul(_h2 ^ s.length, 0x01000193);
+        for (let i = 0; i < n; i++) {
             const c = s.charCodeAt(i);
             h1 = Math.imul(h1 ^ c, 0x01000193);
             h2 = Math.imul(h2 ^ c, 0x85ebca6b);
         }
-        return [h1, h2];
+        _h1 = h1;
+        _h2 = h2;
+    }
+
+    function cssSig(css) {
+        _h1 = 0x811c9dc5;
+        _h2 = 0x9e3779b9;
+        mixHash(css, css.length);
+        return `${css.length}:${(_h1 >>> 0) * 2097152 + (_h2 >>> 11)}`;
     }
 
     function elemHash(el, extra = "", stl = el.getAttribute("style") || "") {
-        const tag = el.nodeName;
+        _h1 = 0x811c9dc5;
+        _h2 = 0x9e3779b9;
+        mixHash(el.nodeName);
         const cls = typeof el.className === "string" ? el.className : (el.getAttribute("class") || "");
-        let [h1, h2] = hashPair(0x811c9dc5, 0x9e3779b9, tag);
-        if (cls) [h1, h2] = hashPair(h1, h2, cls);
-        if (stl) [h1, h2] = hashPair(h1, h2, stl);
-        if (extra) [h1, h2] = hashPair(h1, h2, extra);
-        return (h1 >>> 0) * 2097152 + (h2 >>> 11);
+        if (cls) mixHash(cls);
+        if (stl) mixHash(stl);
+        if (extra) mixHash(extra);
+        return (_h1 >>> 0) * 2097152 + (_h2 >>> 11);
     }
 
     function registerComputed(ff, el, editorState) {
@@ -705,40 +760,40 @@
         ? () => navigator.scheduling.isInputPending()
         : () => false;
 
-    function sampleVarSlice(queue, pos, editorState, overBudget) {
-        let added = false;
+    function sampleVarSlice(queue, pos, editorState, sliceEnd) {
         while (pos.i < queue.length && st.sampled.size < LIMITS.sampled) {
-            if (!pos.active) {
-                if (pos.steps > 0 && overBudget()) return { added, done: false };
-                const batch = queue.slice(pos.i, pos.i + 8);
-                pos.i += 8;
+            if (pos.j === 0) {
+                if (pos.steps > 0 && (isInputPending() || performance.now() >= sliceEnd)) return false;
+                const end = Math.min(pos.i + 8, queue.length);
+                pos.end = end;
                 pos.steps++;
-                let hit = true;
-                if (batch.length > 1) {
-                    try { hit = !!document.querySelector(batch.join(",")); } catch {}
+                if (end - pos.i > 1) {
+                    let joined = queue[pos.i];
+                    for (let k = pos.i + 1; k < end; k++) joined += "," + queue[k];
+                    let hit = true;
+                    try { hit = !!document.querySelector(joined); } catch {}
+                    if (!hit) { pos.i = end; continue; }
                 }
-                if (!hit) continue;
-                pos.active = batch;
-                pos.j = 0;
+                pos.j = pos.i;
             }
-            while (pos.j < pos.active.length && st.sampled.size < LIMITS.sampled) {
-                if (pos.steps > 0 && overBudget()) return { added, done: false };
-                const sel = pos.active[pos.j++];
+            while (pos.j < pos.end && st.sampled.size < LIMITS.sampled) {
+                if (pos.steps > 0 && (isInputPending() || performance.now() >= sliceEnd)) return false;
+                const sel = queue[pos.j++];
                 const fresh = st.newVarSels.has(sel);
                 pos.steps++;
                 try {
-                    let n = 0;
-                    for (const el of document.querySelectorAll(sel)) {
-                        if (processElement(el, editorState, true, fresh)) added = true;
-                        if (++n >= 16 || st.sampled.size >= LIMITS.sampled) break;
+                    const list = document.querySelectorAll(sel);
+                    for (let k = 0, lim = Math.min(list.length, 16); k < lim && st.sampled.size < LIMITS.sampled; k++) {
+                        if (processElement(list[k], editorState, true, fresh)) pos.added = true;
                     }
                 }
                 catch {}
             }
-            pos.active = null;
+            pos.i = pos.end;
+            pos.j = 0;
         }
         st.newVarSels.clear();
-        return { added, done: true };
+        return true;
     }
 
     function sample() {
@@ -752,7 +807,7 @@
         const cursor = { stack: [document.body], walker: null };
         const varQueue = st.pendingVarSels.size ? [...st.pendingVarSels] : null;
         if (varQueue) st.pendingVarSels.clear();
-        const varPos = { i: 0, j: 0, active: null, steps: 0 };
+        const varPos = { i: 0, j: 0, end: 0, steps: 0, added: false };
         let varsDone = !varQueue, visited = 0, added = false;
 
         const finish = () => {
@@ -771,22 +826,21 @@
             const idle = !!(deadline && typeof deadline.timeRemaining === "function" && !deadline.didTimeout);
             const sliceMs = idle ? Math.max(0, Math.min(10, deadline.timeRemaining() - 2)) : 8;
             const sliceEnd = performance.now() + sliceMs;
-            const overBudget = () => isInputPending() || performance.now() >= sliceEnd;
 
             if (!varsDone) {
                 varPos.steps = 0;
-                const res = sampleVarSlice(varQueue, varPos, editorState, overBudget);
-                if (res.added) added = true;
-                if (!res.done) { nextBg(chunk); return; }
+                const done = sampleVarSlice(varQueue, varPos, editorState, sliceEnd);
+                if (varPos.added) added = true;
+                if (!done) { nextBg(chunk); return; }
                 varsDone = true;
-                if (varPos.steps > 0 && overBudget()) { nextBg(chunk); return; }
+                if (varPos.steps > 0 && (isInputPending() || performance.now() >= sliceEnd)) { nextBg(chunk); return; }
             }
 
             const full = st.hasUnreadable || st.needsResample || st.varSelsOverflow;
             let step = 0;
 
             while (visited < LIMITS.sampleDom && st.sampled.size < LIMITS.sampled) {
-                if ((step & 15) === 0 && (step > 0 || idle) && (overBudget() || (!idle && step >= LIMITS.chunk))) {
+                if ((step & 15) === 0 && (step > 0 || idle) && (isInputPending() || performance.now() >= sliceEnd || (!idle && step >= LIMITS.chunk))) {
                     nextBg(chunk);
                     return;
                 }
@@ -797,9 +851,15 @@
                 if (el.shadowRoot && scanShadowRoot(el.shadowRoot)) added = true;
                 const stl = el.hasAttribute("style") ? el.getAttribute("style") : "";
                 const hasInlineFont = !!stl && stl.includes("font") && el.style && (el.style.fontFamily || el.style.font);
-                if ((hasInlineFont || (full && !SKIP_TAGS.has(el.localName) && hasDirectText(el))) &&
-                    processElement(el, editorState, full, false, stl)) {
-                    added = true;
+                if (hasInlineFont) {
+                    if (processElement(el, editorState, full, false, stl)) added = true;
+                }
+                else if (full && !SKIP_TAGS.has(el.localName)) {
+                    const key = elemHash(el, el.parentElement ? el.parentElement.nodeName : "", stl);
+                    if (!st.sampled.has(key) && hasDirectText(el)) {
+                        st.sampled.add(key);
+                        if (registerComputed(computedFamily(el), el, editorState)) added = true;
+                    }
                 }
             }
 
@@ -847,7 +907,7 @@
 
             let scope = ta.parentElement;
             for (let depth = 0; depth < 2 && scope && scope !== document.body && scope !== document.documentElement; depth++, scope = scope.parentElement) {
-                for (const child of scope.children) {
+                for (let child = scope.firstElementChild; child; child = child.nextElementSibling) {
                     if (isMirrorOverlay(child, ta, tr)) child.setAttribute("data-rme-mirror", "");
                 }
             }
@@ -875,7 +935,7 @@
 
         flushLearn();
         if (cfg.settings.mono.textarea) syncTextareaMirrors();
-        if (changed || st.lastCss === null || !st.bodyCat || st.syncJs) rebuild();
+        if (changed || !st.lastCssSig || !st.bodyCat || st.syncJs) rebuild();
         if (changed && st.faceRules.length) deleteFontFaces();
         if (changed || !st.sampledOnce || st.needsResample) sample();
         st.initialDone = true;
@@ -920,12 +980,9 @@
     function turnOff(reason) {
         cfg = null;
         offReason = reason;
-        if (st) {
-            if (st.timer) clearTimeout(st.timer);
-            st.lastReport = null;
-            st.lastReportAt = 0;
-        }
+        if (st && st.timer) clearTimeout(st.timer);
         clearJsFaces();
+        st = null;
         clearTextareaMirrors();
         baseSink.set("");
         siteSink.set("");
@@ -992,7 +1049,7 @@
 
     function hasDirectText(el) {
         for (let n = el.firstChild; n; n = n.nextSibling) {
-            if (n.nodeType === 3 && /\S/.test(n.nodeValue)) return true;
+            if (n.nodeType === 3 && n.length > 0 && /\S/.test(n.nodeValue)) return true;
         }
         const t = el.localName;
         return t === "input" || t === "textarea" || t === "select" || (el.hasAttribute("contenteditable") && el.isContentEditable);
@@ -1005,9 +1062,9 @@
 
         walkElements(root, LIMITS.reportDom, el => {
             if (SKIP_TAGS.has(el.localName) || !hasDirectText(el)) return;
-            const stl = el.getAttribute("style") || "";
+            const stl = el.hasAttribute("style") ? el.getAttribute("style") : "";
             let ff;
-            const iff = stl.includes("font") && el.style && el.style.fontFamily;
+            const iff = stl && stl.includes("font") && el.style && el.style.fontFamily;
             if (iff && !iff.includes("var(")) ff = iff;
             else {
                 const cls = typeof el.className === "string" ? el.className : (el.getAttribute("class") || "");
@@ -1023,7 +1080,10 @@
         for (const [ff, count] of counts) {
             const a = analyze(ff);
             const key = a && a.unknown && norm(a.unknown);
-            if (key && !cfg.matchers.manual.has(key)) unknown.set(key, { name: a.unknown, count: (unknown.has(key) ? unknown.get(key).count : 0) + count });
+            if (!key || cfg.matchers.manual.has(key)) continue;
+            const prev = unknown.get(key);
+            if (prev) prev.count += count;
+            else unknown.set(key, { name: a.unknown, count });
         }
         return [...unknown.values()].sort((a, b) => b.count - a.count).slice(0, 30);
     }

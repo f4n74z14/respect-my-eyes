@@ -367,9 +367,43 @@
         return await runOnWindow(window, { commonSrc, contentSrc, waitMs: 600 });
     }
 
+    async function runAllocStress({ commonSrc, contentSrc }) {
+        const vars = Array.from({ length: 200 }, (_, i) => `--v-${i}: "VarFont${i}", sans-serif;`).join("");
+        const nonFontVars = Array.from({ length: 150 }, (_, i) => `--s-${i}: 0 ${i % 8}px 4px black, 0 0 1px gray;`).join("");
+        const css = [
+            `:root{${vars}${nonFontVars}}`,
+            ...Array.from({ length: 800 }, (_, i) => `.c-${i}{color:#${(i % 899) + 100};padding:2px}`),
+            ...Array.from({ length: 300 }, (_, i) => `.pv-${i}{font:var(--v-${i % 200}, 16px "Pend${i % 20}", sans-serif);letter-spacing:0}`),
+            ...Array.from({ length: 200 }, (_, i) => `.m-${i}{font-family:"Fam${i % 40}",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}`)
+        ].join("\n");
+        document.documentElement.innerHTML = `<head><style>${css}</style></head><body><div id="root"></div></body>`;
+        const frag = document.createDocumentFragment();
+        for (let i = 0; i < 1800; i++) {
+            const el = document.createElement("div");
+            el.className = `pv-${i % 300} m-${i % 200}`;
+            el.textContent = `Row ${i}`;
+            if (i % 15 === 0) el.setAttribute("style", `font-family:"Inl${i % 60}",sans-serif`);
+            frag.appendChild(el);
+        }
+        document.getElementById("root").appendChild(frag);
+        for (let i = 0; i < 50; i++) {
+            try { document.fonts.add(new FontFace(`JsAlloc${i}`, 'local("Arial")', { weight: i % 2 ? "1 1000" : "400" })); } catch {}
+        }
+        const out = await runOnWindow(window, { commonSrc, contentSrc, waitMs: 700 });
+        const m = self.RME.buildMatchers(self.RME.normalizeSettings(null));
+        const t0 = performance.now();
+        for (let i = 0; i < 1500; i++) {
+            self.RME.analyzeStack(`"Stack${i}", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`, m);
+            self.RME.looksLikeFontStack(`0 ${i % 9}px 4px gray, 0 0 2px black`, "--shadow");
+            self.RME.dropSweeps(`.cls-${i % 50}, .sub-${i % 20}:hover`);
+        }
+        return { ...out, commonChurnMs: round(performance.now() - t0) };
+    }
+
     self.RMEBench = {
         runLive: opts => runOnWindow(window, opts),
         runWeakSpots,
-        runReportStress
+        runReportStress,
+        runAllocStress
     };
 })();

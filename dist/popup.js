@@ -7,11 +7,12 @@
     const SITE_CATS = [["sans", "Sans"], ["serif", "Serif"], ["mono", "Mono"], ["ignore", "Icon"]];
     const BROWSER_STORES = new Set(["chromewebstore.google.com", "microsoftedge.microsoft.com"]);
     const UNKNOWN_PREVIEW = 4, UNKNOWN_FILTER_FROM = 6, MAX_UNKNOWN = 30, MAX_LIVE_ADDS = 30, LIVE_POLL_MS = 1200;
+    const REPORT_MSG = { type: "rme:report" }, REPORT_LIVE_MSG = { type: "rme:report", live: true }, FRAME_ZERO = { frameId: 0 };
 
-    let settings, bf, tab, host = "", report = null, baseBanner = "", lastTabLearned = [];
+    let settings, bf, tab, tabStateMsg = null, host = "", report = null, baseBanner = "", lastTabLearned = [];
     let unknownList = [], unknownExpanded = false, unknownInitialized = false, liveAddedCount = 0;
     let pollTimer = 0, liveBusy = false, stopped = false, lastSiteSig = "", lastEditorsSig = "";
-    const unknownCards = new Map();
+    const unknownCards = new Map(), unknownByKey = new Map(), manualKeys = new Set();
 
     const save = () => F.storage.save(settings);
     const setSiteFlag = (list, active) => {
@@ -77,7 +78,11 @@
     }
 
     const formatCount = n => n === 1 ? "1 element" : `${n} elements`;
-    const manualSet = () => new Set((settings.manualFonts || []).map(f => F.norm(f.name)));
+    function syncManualKeys() {
+        manualKeys.clear();
+        const list = settings && settings.manualFonts;
+        if (list) for (let i = 0; i < list.length; i++) manualKeys.add(F.norm(list[i].name));
+    }
 
     function getUnknownCard(item) {
         const cached = unknownCards.get(item.key);
@@ -107,10 +112,12 @@
                     ? settings.manualFonts.map((f, i) => i === idx ? { name: f.name, category } : f)
                     : [...settings.manualFonts, { name, category }];
                 settings.manualFonts = F.cleanManual(next);
+                syncManualKeys();
                 await save();
 
                 unknownList = unknownList.filter(f => f.key !== key);
                 unknownCards.delete(key);
+                unknownByKey.delete(key);
                 const finishRemove = () => drawUnknown();
                 const delay = animDelay(160);
                 if (!delay) finishRemove();
@@ -159,19 +166,21 @@
 
     // Merge incoming unclassified fonts without shifting or dropping existing items (append-only, session-capped)
     function mergeUnknown(incoming) {
-        if (!Array.isArray(incoming)) return false;
-        const manual = manualSet();
-        const byKey = new Map(unknownList.map(x => [x.key, x]));
+        if (!Array.isArray(incoming) || !incoming.length) {
+            unknownInitialized = true;
+            return false;
+        }
         let changed = false;
 
-        for (const raw of incoming) {
+        for (let i = 0; i < incoming.length; i++) {
+            const raw = incoming[i];
             if (!raw || typeof raw.name !== "string") continue;
             const name = raw.name.trim().slice(0, 200);
             const key = name ? F.norm(name) : "";
-            if (!key || manual.has(key)) continue;
+            if (!key || manualKeys.has(key)) continue;
 
             const count = Number.isFinite(raw.count) && raw.count > 0 ? Math.min(Math.floor(raw.count), 1e7) : 1;
-            const existing = byKey.get(key);
+            const existing = unknownByKey.get(key);
             if (existing) {
                 if (count > existing.count) { existing.count = count; changed = true; }
                 continue;
@@ -181,7 +190,7 @@
 
             const entry = { key, name, count };
             unknownList.push(entry);
-            byKey.set(key, entry);
+            unknownByKey.set(key, entry);
             if (unknownInitialized) liveAddedCount++;
             changed = true;
         }
@@ -192,6 +201,7 @@
     function resetUnknown() {
         unknownList = [];
         unknownCards.clear();
+        unknownByKey.clear();
         unknownExpanded = false;
         unknownInitialized = false;
         liveAddedCount = 0;
@@ -218,22 +228,30 @@
     // already using stay untouched until the next load (they are remembered automatically).
     function renderEditors(tabLearned = []) {
         const active = !!(report && report.active);
-        const editors = active && Array.isArray(report.editors) ? report.editors.slice(0, 6) : [];
-        const late = F.cleanNameList([...(active && Array.isArray(report.deferred) ? report.deferred : []), ...tabLearned]).slice(0, 24);
+        const rawEditors = active && Array.isArray(report.editors) ? report.editors : null;
+        const rawDeferred = active && Array.isArray(report.deferred) ? report.deferred : null;
+        const siteOff = !!(active && report.siteOff);
+        if (!(rawEditors && rawEditors.length) && !(rawDeferred && rawDeferred.length) && !tabLearned.length && !siteOff) {
+            if (lastEditorsSig !== "hidden") {
+                lastEditorsSig = "hidden";
+                $("editorsBox").hidden = true;
+            }
+            return;
+        }
+
+        const editors = rawEditors ? rawEditors.slice(0, 6) : [];
+        const late = (rawDeferred && rawDeferred.length) || tabLearned.length
+            ? F.cleanNameList([...(rawDeferred || []), ...tabLearned]).slice(0, 24)
+            : [];
         const protectOn = settings.editors.protect;
         const autoReload = settings.editors.autoReload;
-        const siteOff = !!(active && report.siteOff);
-        const show = !!(editors.length || late.length || siteOff);
 
-        const sig = show
-            ? `${protectOn}|${autoReload}|${siteOff}|${editors.map(e => `${e.sample}:${e.count}`).join(",")}|${late.join(",")}`
-            : "hidden";
+        const sig = `${protectOn}|${autoReload}|${siteOff}|${editors.map(e => `${e.sample}:${e.count}`).join(",")}|${late.join(",")}`;
         if (sig === lastEditorsSig) return;
         const hadLate = lastEditorsSig && lastEditorsSig !== "hidden" && !lastEditorsSig.endsWith("|");
         lastEditorsSig = sig;
 
-        $("editorsBox").hidden = !show;
-        if (!show) return;
+        $("editorsBox").hidden = false;
 
         bindSwitch("edSwitch", !siteOff && protectOn, async protect => {
             settings.editors.offSites = setSiteFlag(settings.editors.offSites, protect);
@@ -285,8 +303,8 @@
     async function fetchTabInfo(live = false) {
         if (!tab) return { rep: null, state: null };
         const [rep, state] = await Promise.all([
-            chrome.tabs.sendMessage(tab.id, live ? { type: "rme:report", live: true } : { type: "rme:report" }, { frameId: 0 }).catch(() => null),
-            F.ui.send({ type: "rme:tabState", tabId: tab.id }).catch(() => null)
+            chrome.tabs.sendMessage(tab.id, live ? REPORT_LIVE_MSG : REPORT_MSG, FRAME_ZERO).catch(() => null),
+            F.ui.send(tabStateMsg).catch(() => null)
         ]);
         return { rep, state };
     }
@@ -361,6 +379,7 @@
 
     async function main() {
         ({ settings, bf } = await F.storage.load());
+        syncManualKeys();
         applyFonts(settings, bf);
 
         const initialEnabled = settings.enabled;
@@ -397,6 +416,7 @@
         }
 
         [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        tabStateMsg = tab ? { type: "rme:tabState", tabId: tab.id } : null;
 
         try {
             const { rep, state } = await fetchTabInfo(false);
@@ -422,16 +442,17 @@
         if (changes[F.KEYS.fonts]) bf = changes[F.KEYS.fonts].newValue;
         if (changes[F.KEYS.settings]) settings = F.normalizeSettings(changes[F.KEYS.settings].newValue);
         if (settings) {
+            syncManualKeys();
             applyFonts(settings, bf);
             renderFonts();
             $("enabled").checked = settings.enabled;
             $("app").classList.toggle("off", !settings.enabled);
 
-            const manual = manualSet();
             const before = unknownList.length;
             unknownList = unknownList.filter(f => {
-                if (!manual.has(f.key)) return true;
+                if (!manualKeys.has(f.key)) return true;
                 unknownCards.delete(f.key);
+                unknownByKey.delete(f.key);
                 return false;
             });
             if (unknownList.length !== before) drawUnknown();

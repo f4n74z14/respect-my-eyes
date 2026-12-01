@@ -117,20 +117,20 @@
     function applyFonts(settings, bf) {
         const { fonts } = F.resolveFonts(settings, bf);
         const root = document.documentElement;
-        const faces = [];
+        let css = "";
 
-        for (const [prop, cat, alias, fb] of [
-            ["--font-ui", "sans", "__rme_ui_sans", "sans-serif"],
-            ["--font-mono", "mono", "__rme_ui_mono", "monospace"]
-        ]) {
+        const setUiVar = (prop, cat, alias, fb) => {
             if (fonts[cat].source === "default") {
                 root.style.removeProperty(prop);
-            } else {
-                faces.push(F.fontFaceCss(alias, cat, fonts[cat].name, null));
-                root.style.setProperty(prop, `${F.cssQuote(fonts[cat].name)}, ${F.cssQuote(alias)}, ${fb}`);
+                return;
             }
-        }
-        setUiFaces(faces.join("\n"));
+            const face = F.fontFaceCss(alias, cat, fonts[cat].name, null);
+            css = css ? `${css}\n${face}` : face;
+            root.style.setProperty(prop, `${F.cssQuote(fonts[cat].name)}, ${F.cssQuote(alias)}, ${fb}`);
+        };
+        setUiVar("--font-ui", "sans", "__rme_ui_sans", "sans-serif");
+        setUiVar("--font-mono", "mono", "__rme_ui_mono", "monospace");
+        setUiFaces(css);
         root.classList.add("ready");
     }
 

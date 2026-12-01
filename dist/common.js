@@ -109,7 +109,12 @@
     const SKIP_VALUE = /\b(initial|inherit|unset|revert(-layer)?)\b|var\s*\(|[=&]|^a$/i;
     const DEFAULT_ICON_RE = listRe(ICON_SRC);
 
-    const norm = name => String(name).trim().replace(/\s+/g, " ").toLowerCase();
+    const COLLAPSE_WS = /\s{2,}|[\t\r\n\f\v]/;
+    function norm(name) {
+        const s = typeof name === "string" ? name : String(name);
+        const t = s.length && (s.charCodeAt(0) <= 32 || s.charCodeAt(s.length - 1) <= 32) ? s.trim() : s;
+        return (COLLAPSE_WS.test(t) ? t.replace(/\s+/g, " ") : t).toLowerCase();
+    }
     const cssQuote = name => `"${String(name).replace(/[\x00-\x1f\x7f\\"]/g, "")}"`;
     const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -133,33 +138,48 @@
         return null;
     }
 
-    // Split a font-family value on top-level commas using index slices
-    function splitFamilies(value) {
-        const out = [];
-        let start = 0, quote = "";
+    const IMP_SUFFIX = /\s*!important$/i;
+    const BAD_STACK_CHARS = /[{};@\\()\r\n]/;
 
-        const pushPart = part => {
-            if (out.length >= 64) return;
-            let t = part.trim();
-            if (t.includes("!")) t = t.replace(/\s*!important$/i, "");
-            if (!t) return;
+    function emitFamily(value, start, end, count, fn) {
+        if (count >= 64) return count;
+        let s = start, e = end;
+        while (s < e && value.charCodeAt(s) <= 32) s++;
+        while (e > s && value.charCodeAt(e - 1) <= 32) e--;
+        if (s >= e) return count;
 
-            const q = t[0];
-            const quoted = (q === '"' || q === "'") && t[t.length - 1] === q && t.length >= 2;
-            const name = quoted ? t.slice(1, -1).trim() : t;
-            if (!name) return;
+        let t = value.slice(s, e);
+        if (t.includes("!")) t = t.replace(IMP_SUFFIX, "");
+        if (!t) return count;
 
-            const lower = norm(name);
-            out.push({ name, lower, generic: !quoted && isReservedFamily(lower) });
-        };
+        const q = t[0];
+        const quoted = (q === '"' || q === "'") && t[t.length - 1] === q && t.length >= 2;
+        const name = quoted ? t.slice(1, -1).trim() : t;
+        if (!name) return count;
 
-        for (let i = 0; i < value.length && out.length < 64; i++) {
+        count++;
+        const lower = norm(name);
+        fn(name, lower, !quoted && isReservedFamily(lower), count);
+        return count;
+    }
+
+    // Iterate a font-family value on top-level commas without intermediate arrays or per-call closures
+    function forEachFamily(value, fn) {
+        if (!value.includes(",")) { emitFamily(value, 0, value.length, 0, fn); return; }
+        let start = 0, quote = "", count = 0;
+
+        for (let i = 0; i < value.length && count < 64; i++) {
             const ch = value[i];
             if (quote) { if (ch === quote) quote = ""; }
             else if (ch === '"' || ch === "'") quote = ch;
-            else if (ch === ",") { pushPart(value.slice(start, i)); start = i + 1; }
+            else if (ch === ",") { count = emitFamily(value, start, i, count, fn); start = i + 1; }
         }
-        pushPart(value.slice(start));
+        emitFamily(value, start, value.length, count, fn);
+    }
+
+    function splitFamilies(value) {
+        const out = [];
+        forEachFamily(value, (name, lower, generic) => out.push({ name, lower, generic }));
         return out;
     }
 
@@ -170,29 +190,32 @@
     function analyzeStack(value, m) {
         if (!value || SKIP_VALUE.test(value)) return null;
 
-        const tokens = splitFamilies(value);
-        if (!tokens.length) return null;
-
-        let genericCat = null, pure = true;
-        for (const t of tokens) {
-            if (t.generic) {
-                if (GENERIC_CAT[t.lower]) genericCat = GENERIC_CAT[t.lower];
-                if (!PURE_GENERICS[t.lower]) pure = false;
-            }
-            else pure = false;
-        }
-
         const names = [];
-        for (const t of tokens) {
-            if (t.generic) continue;
-            let cat = classifyName(t.lower, m), inferred = false;
-            if (!cat && genericCat) { cat = genericCat; inferred = true; }
-            names.push({ name: t.name, lower: t.lower, cat, inferred });
-        }
+        let genericCat = null, pure = true, firstGeneric = false, seen = 0;
 
-        const t0 = tokens[0];
-        const firstGeneric = !!(t0 && t0.generic && !PURE_GENERICS[t0.lower] && GENERIC_CAT[t0.lower]);
-        const cat = firstGeneric ? GENERIC_CAT[t0.lower]
+        forEachFamily(value, (name, lower, generic, idx) => {
+            seen = idx;
+            if (generic) {
+                const g = GENERIC_CAT[lower];
+                if (g) {
+                    genericCat = g;
+                    if (idx === 1 && !PURE_GENERICS[lower]) firstGeneric = true;
+                }
+                if (!PURE_GENERICS[lower]) pure = false;
+            }
+            else {
+                pure = false;
+                names.push({ name, lower, cat: classifyName(lower, m), inferred: false });
+            }
+        });
+        if (!seen) return null;
+
+        if (genericCat) {
+            for (let i = 0; i < names.length; i++) {
+                if (!names[i].cat) { names[i].cat = genericCat; names[i].inferred = true; }
+            }
+        }
+        const cat = firstGeneric ? genericCat
             : (names.length ? (names[0].cat === "icon" ? "skip" : names[0].cat) : genericCat);
 
         return { names, cat, pure, firstGeneric, unknown: names.length && !names[0].cat ? names[0].name : null };
@@ -201,22 +224,35 @@
     const FONT_PROP = /font|family|typeface/i;
     const NON_FONT_PROP = /size|weight|style|height|spacing/i;
     const NON_FONT_START = /^[#.\d]|^-\d/;
-    const HAS_LETTER = /[a-z\p{L}]/iu;
+    const HAS_ASCII_LETTER = /[a-z]/i;
+    let unicodeLetterRe = null;
+
+    function hasLetter(value) {
+        if (HAS_ASCII_LETTER.test(value)) return true;
+        for (let i = 0; i < value.length; i++) {
+            if (value.charCodeAt(i) > 127) {
+                if (!unicodeLetterRe) unicodeLetterRe = /\p{L}/u;
+                return unicodeLetterRe.test(value);
+            }
+        }
+        return false;
+    }
 
     function looksLikeFontStack(value, prop) {
-        if (!value || NON_FONT_START.test(value) || /[{};@\\()\r\n]/.test(value) || !HAS_LETTER.test(value)) return false;
+        if (!value || NON_FONT_START.test(value) || BAD_STACK_CHARS.test(value) || !hasLetter(value)) return false;
         const fontProp = FONT_PROP.test(prop) && !NON_FONT_PROP.test(prop);
         if (fontProp) return true;
-        if (!value.includes(",")) return !!GENERIC_CAT[norm(value)];
-        const last = splitFamilies(value).pop();
-        return !!(last && last.generic && GENERIC_CAT[last.lower]);
+        const comma = value.lastIndexOf(",");
+        if (comma < 0) return !!GENERIC_CAT[norm(value)];
+        let tail = value.slice(comma + 1).trim();
+        if (tail.includes("!")) tail = tail.replace(IMP_SUFFIX, "");
+        return !!GENERIC_CAT[norm(tail)];
     }
 
     // -----------------------------------------------------------------------------------------------------------------
     // Validation & settings normalization
     // -----------------------------------------------------------------------------------------------------------------
 
-    const clone = typeof structuredClone === "function" ? o => structuredClone(o) : o => JSON.parse(JSON.stringify(o));
     const clampNum = (v, def, min, max) => isFinite(v = parseFloat(v)) ? Math.min(max, Math.max(min, v)) : def;
     const pickEnum = (v, allowed, def) => allowed.includes(v) ? v : def;
 
@@ -251,12 +287,18 @@
     }
 
     const splitSelectorList = text => scanSelectorList(text).parts.filter(Boolean);
-    const dropSweeps = text => splitSelectorList(text).filter(s => !/(^|[\s>+~])\*$/.test(s)).join(",");
+    const dropSweeps = text => !text.includes("*") ? text
+        : (!text.includes(",") ? (/(^|[\s>+~])\*$/.test(text.trim()) ? "" : text.trim())
+            : splitSelectorList(text).filter(s => !/(^|[\s>+~])\*$/.test(s)).join(","));
 
     // Chromium's CSS.supports("selector(...)") rejects comma-separated lists, so check each item inside :is(...)
     function validSelector(sel) {
         sel = String(sel || "").trim();
         if (!sel || /[{};@\\]/.test(sel)) return false;
+        if (!sel.includes(",") && !/[()[\]"']/.test(sel)) {
+            try { return typeof CSS === "undefined" || !CSS.supports || CSS.supports(`selector(:is(${sel}))`); }
+            catch { return false; }
+        }
         const { parts, balanced, hasEmpty } = scanSelectorList(sel);
         if (!balanced || hasEmpty) return false;
         try {
@@ -316,18 +358,33 @@
     }
 
     function normalizeSettings(raw) {
-        const s = clone(DEFAULT_SETTINGS);
-        if (!raw || typeof raw !== "object") return s;
+        const hasRaw = !!raw && typeof raw === "object";
+        const s = {
+            version: 4,
+            enabled: !hasRaw || raw.enabled !== false,
+            excludedSites: hasRaw && Array.isArray(raw.excludedSites) && raw.excludedSites.length ? cleanHostList(raw.excludedSites) : [],
+            fonts: {
+                sans: { mode: "browser", custom: "" },
+                serif: { mode: "browser", custom: "" },
+                mono: { mode: "browser", custom: "" }
+            },
+            mono: { sizeMode: "browser", customSize: 13, scaleMode: "auto", customScale: 81.25, textarea: false },
+            editors: { protect: true, autoReload: false, selectors: [], offSites: [] },
+            manualFonts: hasRaw && Array.isArray(raw.manualFonts)
+                ? cleanManual(raw.manualFonts)
+                : DEFAULT_MANUAL_FONTS.map(f => ({ name: f.name, category: f.category })),
+            iconPatterns: []
+        };
+        if (!hasRaw) return s;
 
         const ver = typeof raw.version === "number" ? raw.version : 2;
-        s.enabled = raw.enabled !== false;
-        s.excludedSites = cleanHostList(raw.excludedSites);
-
-        for (const c of CATS) {
-            const r = raw.fonts && raw.fonts[c];
-            if (r && typeof r === "object") {
-                s.fonts[c].mode = r.mode === "custom" ? "custom" : "browser";
-                s.fonts[c].custom = cleanFontName(r.custom);
+        if (raw.fonts && typeof raw.fonts === "object") {
+            for (const c of CATS) {
+                const r = raw.fonts[c];
+                if (r && typeof r === "object") {
+                    s.fonts[c].mode = r.mode === "custom" ? "custom" : "browser";
+                    s.fonts[c].custom = cleanFontName(r.custom);
+                }
             }
         }
 
@@ -344,14 +401,13 @@
         if (e && typeof e === "object") {
             s.editors.protect = e.protect !== false;
             s.editors.autoReload = e.autoReload === true;
-            s.editors.offSites = cleanHostList(e.offSites);
-            if (Array.isArray(e.selectors)) {
+            if (Array.isArray(e.offSites) && e.offSites.length) s.editors.offSites = cleanHostList(e.offSites);
+            if (Array.isArray(e.selectors) && e.selectors.length) {
                 s.editors.selectors = cleanSelectors(e.selectors).filter(x => !EDITOR_ROOTS.includes(x) && x !== "[contenteditable]");
             }
         }
 
-        if (Array.isArray(raw.manualFonts)) s.manualFonts = cleanManual(raw.manualFonts);
-        if (Array.isArray(raw.iconPatterns)) {
+        if (Array.isArray(raw.iconPatterns) && raw.iconPatterns.length) {
             s.iconPatterns = raw.iconPatterns.map(p => String(p).trim().slice(0, 80)).filter(Boolean).slice(0, 200);
         }
         return s;
@@ -399,18 +455,29 @@
     const WEIGHTS = [400, 700];
     const familyValue = (cat, fonts) => `${cssQuote(fonts[cat].name)}, ${GENERIC_FALLBACK[cat]}`;
 
-    function srcFor(fontName, bold, italic) {
-        const L = suffix => `local(${cssQuote(fontName + suffix)})`;
-        if (!bold && !italic) return [L(""), L(" Regular")];
-        if (bold && !italic) return [L(" Bold"), L("")];
-        if (!bold && italic) return [L(" Italic"), L(" Oblique"), L("")];
-        return [L(" Bold Italic"), L(" Bold Oblique"), L(" Bold"), L("")];
+    const SRC_CACHE = new Map();
+    function srcTuple(fontName) {
+        let t = SRC_CACHE.get(fontName);
+        if (!t) {
+            const q = cssQuote(fontName), p = q.slice(0, -1);
+            t = [
+                `local(${q}),local(${p} Regular")`,
+                `local(${p} Italic"),local(${p} Oblique"),local(${q})`,
+                `local(${p} Bold"),local(${q})`,
+                `local(${p} Bold Italic"),local(${p} Bold Oblique"),local(${p} Bold"),local(${q})`
+            ];
+            if (SRC_CACHE.size < 16) SRC_CACHE.set(fontName, t);
+        }
+        return t;
     }
+
+    const srcFor = (fontName, bold, italic) => srcTuple(fontName)[(bold ? 2 : 0) + (italic ? 1 : 0)];
 
     function faceRule(fam, weight, style, stretch, src, scalePct) {
         const stretchDecl = stretch && stretch !== "normal" ? `;font-stretch:${stretch}` : "";
         const adjustDecl = scalePct ? `size-adjust:${scalePct}%;` : "";
-        return `@font-face{font-family:${fam};font-weight:${weight};font-style:${style}${stretchDecl};src:${src.join(",")};${adjustDecl}}`;
+        const srcStr = typeof src === "string" ? src : src.join(",");
+        return `@font-face{font-family:${fam};font-weight:${weight};font-style:${style}${stretchDecl};src:${srcStr};${adjustDecl}}`;
     }
 
     function weightBounds(weight) {
@@ -424,22 +491,18 @@
         return isNaN(first) ? null : [first, last];
     }
 
-    function isStandardFace(d) {
-        const w = d.weight, s = d.style, st = d.stretch || "normal";
-        if ((s !== "normal" && s !== "italic") || (st !== "normal" && st !== "100%")) return false;
+    function isStdDesc(w, s, st = "normal") {
+        const stretch = st || "normal";
+        if ((s !== "normal" && s !== "italic") || (stretch !== "normal" && stretch !== "100%")) return false;
         if (w === "400" || w === "700" || w === "normal" || w === "bold") return true;
         const b = weightBounds(w);
         return !!b && b[0] === b[1] && WEIGHTS.includes(b[0]);
     }
+    const isStandardFace = d => isStdDesc(d.weight, d.style, d.stretch);
 
     function fontFaceCss(family, cat, fontName, scalePct) {
-        const fam = cssQuote(family), adj = cat === "mono" ? scalePct : null, out = [];
-        for (const w of WEIGHTS) {
-            for (const style of ["normal", "italic"]) {
-                out.push(faceRule(fam, w, style, null, srcFor(fontName, w >= 600, style === "italic"), adj));
-            }
-        }
-        return out.join("\n");
+        const fam = cssQuote(family), adj = cat === "mono" ? scalePct : null, t = srcTuple(fontName);
+        return `${faceRule(fam, 400, "normal", null, t[0], adj)}\n${faceRule(fam, 400, "italic", null, t[1], adj)}\n${faceRule(fam, 700, "normal", null, t[2], adj)}\n${faceRule(fam, 700, "italic", null, t[3], adj)}`;
     }
 
     function fontFaceVariants(cat, fontName, scalePct, d) {
@@ -463,7 +526,13 @@
         const variants = fontFaceVariants(cat, fontName, scalePct, d);
         if (!variants) return "";
         const fam = cssQuote(family);
-        return variants.map(v => faceRule(fam, v.weight, v.style, v.stretch, v.src, v.scalePct)).join("\n");
+        let out = "";
+        for (let i = 0; i < variants.length; i++) {
+            const v = variants[i];
+            if (i) out += "\n";
+            out += faceRule(fam, v.weight, v.style, v.stretch, v.src, v.scalePct);
+        }
+        return out;
     }
 
     function jsFontFaceSpecs(family, cat, fontName, scalePct, d) {
@@ -473,7 +542,7 @@
         return variants.map(v => {
             const descriptors = { weight: v.weight, style: v.style, stretch: v.stretch };
             if (v.scalePct) descriptors.sizeAdjust = `${v.scalePct}%`;
-            return { family: fam, source: v.src.join(","), descriptors };
+            return { family: fam, source: v.src, descriptors };
         });
     }
 
@@ -543,6 +612,6 @@
         addHints, HINT_LIMITS, cleanFontName, cleanHostList, cleanSelectors, cleanNameList, cleanManual, parseFontLines,
         norm, cssQuote, isReservedFamily, buildMatchers, classifyName, splitFamilies, analyzeStack, looksLikeFontStack,
         editorBoundary, splitSelectorList, dropSweeps, validSelector, familyValue,
-        fontFaceCss, fontFaceExtraCss, fontFaceVariants, faceRule, jsFontFaceSpecs, isStandardFace, monoRule, monoDefaultsCss
+        fontFaceCss, fontFaceExtraCss, fontFaceVariants, faceRule, jsFontFaceSpecs, isStandardFace, isStdDesc, monoRule, monoDefaultsCss
     };
 })(typeof self !== "undefined" ? self : this);
