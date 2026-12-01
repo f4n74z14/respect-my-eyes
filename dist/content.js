@@ -33,7 +33,7 @@
     const LIMITS = {
         chunk: 250, sampleDom: 6000, reportDom: 8000, analysis: 2000, faces: 1000, pageFaces: 1000,
         faceRules: 1000, selPerCat: 1500, vars: 1000, sampled: 5000, learnPerPage: 24, lateEditors: 25,
-        rulesPerScan: 15000, sheetsPerScan: 200, propsPerRule: 400, touchChecks: 250, selectorLen: 2000, valueLen: 2000
+        rulesPerScan: 20000, sheetsPerScan: 200, propsPerRule: 400, touchChecks: 250, selectorLen: 2000, valueLen: 2000
     };
 
     const HOSTS = (() => {
@@ -80,6 +80,12 @@
         touchesEditor: new Map(),
         sampled: new Set(),
         checkedUnknownFaces: new Set(),
+        scanQueue: [],
+        scanSeen: null,
+        scanStreaming: false,
+        scanChanged: false,
+        scanRules: 0,
+        scanSheets: 0,
         hasUnreadable: false,
         sampledOnce: false,
         needsResample: false,
@@ -88,6 +94,7 @@
         initialDone: false,
         sampling: false,
         sampleAgain: false,
+        sampleAgainFull: false,
         timer: 0,
         winStart: 0,
         winCount: 0,
@@ -293,10 +300,24 @@
     }
 
     function onStyleRule(rule, parentSel) {
+        const sm = rule.styleMap;
+        if (sm && !sm.has("font-family")) {
+            if (sm.size === 0) return "";
+            const sel = resolveRuleSel(rule, parentSel);
+            if (sel) {
+                const c0 = sel.charCodeAt(0);
+                if ((c0 === 58 || c0 === 104 || c0 === 98 || c0 === 72 || c0 === 66) && VAR_SCOPE.test(sel)) {
+                    const style = rule.style;
+                    if (style.length) overrideCustomProps(style, sel);
+                }
+            }
+            return sel || "";
+        }
+
         const style = rule.style;
         const ff = style.fontFamily;
         const f = ff ? "" : style.font;
-        if (!ff && !style.length && (!f || !f.includes("var("))) return "";
+        if (!sm && !ff && !style.length && (!f || !f.includes("var("))) return "";
 
         const sel = resolveRuleSel(rule, parentSel);
         if (ff) {
@@ -315,8 +336,7 @@
             }
         }
         else if ((f && f.includes("var(")) ||
-            (!f && style.length >= 12 &&
-                (rule.styleMap ? rule.styleMap.has("font-family") : typeof style.cssText === "string" && style.cssText.includes("font-family:")))) {
+            (!f && (sm || (style.length >= 12 && typeof style.cssText === "string" && style.cssText.includes("font-family:"))))) {
             addVarSel(sel);
         }
 
@@ -326,81 +346,120 @@
                 overrideCustomProps(style, sel);
             }
         }
-        return sel;
+        return sel || "";
     }
 
-    function scanRule(rule, parent, depth, budget, parentSel = "") {
-        if (budget.rules >= LIMITS.rulesPerScan) return;
-        budget.rules++;
+    function snapshotScanMarks() {
+        return st.faces.size + st.pageFaces.size + st.faceRules.length +
+            st.vars.length + st.pendingVarSels.size +
+            st.sel.sans.size + st.sel.serif.size + st.sel.mono.size +
+            (st.syncJs ? 1 : 0) + (st.hasUnreadable ? 1 : 0) + (st.varSelsOverflow ? 1 : 0);
+    }
 
-        if (isRule(rule, CStyle, 1)) {
-            let resolved = onStyleRule(rule, parentSel);
-            let nested = null;
-            if (depth < 6) { try { nested = rule.cssRules; } catch {} }
-            if (nested && nested.length) {
-                if (!resolved) resolved = resolveRuleSel(rule, parentSel);
-                const nextParent = safeSelector(resolved) && !resolved.includes("&") ? resolved : "";
-                for (let i = 0, len = nested.length; i < len && budget.rules < LIMITS.rulesPerScan; i++) {
-                    scanRule(nested[i], rule, depth + 1, budget, nextParent);
+    function pushSheetFrame(sheet, depth) {
+        if (!sheet || ourSheets.has(sheet) || st.unreadable.has(sheet) || st.scanSeen.has(sheet)) return;
+        if (st.scanSheets >= LIMITS.sheetsPerScan) return;
+        st.scanSeen.add(sheet);
+        st.scanQueue.push({ list: null, idx: 0, start: 0, parent: sheet, sheet, depth, parentSel: "" });
+    }
+
+    function enqueueList(list) {
+        if (!list || !list.length) return;
+        for (let i = list.length - 1; i >= 0; i--) pushSheetFrame(list[i], 0);
+    }
+
+    function enqueueLists(root) {
+        if (!root) return;
+        if (!st.scanSeen) st.scanSeen = new WeakSet();
+        enqueueList(root.adoptedStyleSheets);
+        enqueueList(root.styleSheets);
+    }
+
+    function stepScan(sliceEnd, yieldOnInput) {
+        const q = st.scanQueue;
+        if (!q.length) return false;
+        const marks = snapshotScanMarks();
+        let steps = 0;
+
+        while (q.length && st.scanRules < LIMITS.rulesPerScan) {
+            if (steps > 0 && (steps & 31) === 0 && (performance.now() >= sliceEnd || (yieldOnInput && isInputPending()))) break;
+            const fr = q[q.length - 1];
+
+            if (!fr.list) {
+                const sheet = fr.sheet;
+                if (st.scanSheets >= LIMITS.sheetsPerScan) { q.pop(); continue; }
+                st.scanSheets++;
+                let rules;
+                try { rules = sheet.cssRules; }
+                catch (e) {
+                    if (e && e.name === "SecurityError") { st.unreadable.add(sheet); st.hasUnreadable = true; }
+                    q.pop();
+                    continue;
+                }
+                const start = st.processed.get(sheet) || 0;
+                if (!rules || (st.processed.has(sheet) && rules.length === start)) { q.pop(); continue; }
+                fr.list = rules;
+                fr.idx = fr.start = start;
+            }
+
+            const rules = fr.list;
+            if (fr.idx >= rules.length) {
+                if (fr.sheet) st.processed.set(fr.sheet, fr.idx);
+                q.pop();
+                continue;
+            }
+
+            const rule = rules[fr.idx++];
+            st.scanRules++;
+            steps++;
+
+            if (isRule(rule, CStyle, 1)) {
+                let resolved = onStyleRule(rule, fr.parentSel);
+                let nested = null;
+                if (fr.depth < 6) { try { nested = rule.cssRules; } catch {} }
+                if (nested && nested.length) {
+                    if (!resolved) resolved = resolveRuleSel(rule, fr.parentSel);
+                    const nextParent = safeSelector(resolved) && !resolved.includes("&") ? resolved : "";
+                    q.push({ list: nested, idx: 0, start: 0, parent: rule, sheet: null, depth: fr.depth + 1, parentSel: nextParent });
+                }
+            }
+            else if (isRule(rule, CFace, 5)) {
+                if (st.faceRules.length < LIMITS.faceRules) st.faceRules.push({ rule, parent: fr.parent });
+            }
+            else if (isRule(rule, CImport, 3)) {
+                if (rule.styleSheet && fr.depth < 4) pushSheetFrame(rule.styleSheet, fr.depth + 1);
+            }
+            else if (fr.depth < 6 && !isRule(rule, CKey, 7)) {
+                let nested = null;
+                try { nested = rule.cssRules; } catch {}
+                if (nested && nested.length) {
+                    q.push({ list: nested, idx: 0, start: 0, parent: rule, sheet: null, depth: fr.depth + 1, parentSel: fr.parentSel });
                 }
             }
         }
-        else if (isRule(rule, CFace, 5)) {
-            if (st.faceRules.length < LIMITS.faceRules) st.faceRules.push({ rule, parent });
-        }
-        else if (isRule(rule, CImport, 3)) {
-            if (rule.styleSheet && depth < 4) scanSheet(rule.styleSheet, depth + 1, budget);
-        }
-        else if (depth < 6 && !isRule(rule, CKey, 7)) {
-            let nested = null;
-            try { nested = rule.cssRules; } catch {}
-            if (nested) {
-                for (let i = 0, len = nested.length; i < len && budget.rules < LIMITS.rulesPerScan; i++) {
-                    scanRule(nested[i], rule, depth + 1, budget, parentSel);
-                }
+
+        if (st.scanRules >= LIMITS.rulesPerScan && q.length) {
+            for (let i = 0; i < q.length; i++) {
+                const fr = q[i];
+                if (fr.sheet && fr.list) st.processed.set(fr.sheet, fr.idx);
             }
+            q.length = 0;
         }
-    }
-
-    function scanSheet(sheet, depth, budget) {
-        if (ourSheets.has(sheet) || st.unreadable.has(sheet) || budget.seen.has(sheet)) return false;
-        if (budget.sheets >= LIMITS.sheetsPerScan || budget.rules >= LIMITS.rulesPerScan) return false;
-        budget.seen.add(sheet);
-        budget.sheets++;
-
-        let rules;
-        try { rules = sheet.cssRules; }
-        catch (e) { if (e && e.name === "SecurityError") { st.unreadable.add(sheet); st.hasUnreadable = true; } return false; }
-
-        const start = st.processed.get(sheet) || 0;
-        if (!rules || (st.processed.has(sheet) && rules.length === start)) return false;
-
-        let i = start;
-        for (; i < rules.length && budget.rules < LIMITS.rulesPerScan; i++) scanRule(rules[i], sheet, depth, budget);
-        st.processed.set(sheet, i);
-        return i > start;
-    }
-
-    function scanList(list, budget) {
-        if (!list) return false;
-        let changed = false;
-        for (let i = 0, len = list.length; i < len; i++) {
-            if (budget.sheets >= LIMITS.sheetsPerScan || budget.rules >= LIMITS.rulesPerScan) break;
-            if (scanSheet(list[i], 0, budget)) changed = true;
+        if (!q.length) {
+            st.scanSeen = null;
+            st.scanRules = 0;
+            st.scanSheets = 0;
         }
-        return changed;
-    }
-
-    function scanLists(root) {
-        const budget = { sheets: 0, rules: 0, seen: new WeakSet() };
-        const a = scanList(root.styleSheets, budget);
-        return scanList(root.adoptedStyleSheets, budget) || a;
+        return snapshotScanMarks() !== marks;
     }
 
     function scanShadowRoot(sr) {
         if (!sr || st.scannedRoots.has(sr)) return false;
         st.scannedRoots.add(sr);
-        return scanLists(sr);
+        enqueueLists(sr);
+        const changed = stepScan(performance.now() + 4, false);
+        if (st.scanQueue.length) scheduleCssomStream();
+        return changed;
     }
 
     function deleteFontFaces() {
@@ -433,6 +492,10 @@
                     if (!targets.has(rules[i])) continue;
                     parent.deleteRule(i);
                     if (count !== undefined && i < count) count--;
+                    for (let q = 0; q < st.scanQueue.length; q++) {
+                        const fr = st.scanQueue[q];
+                        if (fr.parent === parent && i < fr.idx) fr.idx--;
+                    }
                 }
                 if (count !== undefined) st.processed.set(parent, count);
             }
@@ -796,31 +859,42 @@
         return true;
     }
 
-    function sample() {
-        if (!st) return;
-        if (st.sampling) { st.sampleAgain = true; return; }
-        if (!document.body || st.sampled.size >= LIMITS.sampled) return;
+    function sample(varsOnly = false) {
+        const ownerSt = st;
+        if (!ownerSt) return;
+        if (ownerSt.sampling) {
+            ownerSt.sampleAgain = true;
+            if (!varsOnly) ownerSt.sampleAgainFull = true;
+            return;
+        }
+        if (!document.body || ownerSt.sampled.size >= LIMITS.sampled) return;
 
-        st.sampling = true;
-        st.sampledOnce = true;
+        const varQueue = ownerSt.pendingVarSels.size ? [...ownerSt.pendingVarSels] : null;
+        if (varQueue) ownerSt.pendingVarSels.clear();
+        if (varsOnly && !varQueue && !ownerSt.needsResample) return;
+
+        ownerSt.sampling = true;
+        ownerSt.sampledOnce = true;
 
         const cursor = { stack: [document.body], walker: null };
-        const varQueue = st.pendingVarSels.size ? [...st.pendingVarSels] : null;
-        if (varQueue) st.pendingVarSels.clear();
         const varPos = { i: 0, j: 0, end: 0, steps: 0, added: false };
-        let varsDone = !varQueue, visited = 0, added = false;
+        let varsDone = !varQueue, visited = varsOnly && !ownerSt.needsResample ? LIMITS.sampleDom : 0, added = false;
 
         const finish = () => {
-            if (!st) return;
-            st.sampling = false;
-            st.needsResample = false;
+            if (st !== ownerSt) return;
+            ownerSt.sampling = false;
+            if (!varsOnly) ownerSt.needsResample = false;
             flushLearn();
             if (added) commit();
-            if (st.sampleAgain) { st.sampleAgain = false; sample(); }
+            if (ownerSt.sampleAgain) {
+                const fullAgain = ownerSt.sampleAgainFull;
+                ownerSt.sampleAgain = ownerSt.sampleAgainFull = false;
+                sample(!fullAgain);
+            }
         };
 
         const chunk = deadline => {
-            if (!cfg || !st) return;
+            if (!cfg || st !== ownerSt) return;
             editorPresentCache = editorRootsCache = null;
             const editorState = hasEditor() ? null : false;
             const idle = !!(deadline && typeof deadline.timeRemaining === "function" && !deadline.didTimeout);
@@ -836,10 +910,10 @@
                 if (varPos.steps > 0 && (isInputPending() || performance.now() >= sliceEnd)) { nextBg(chunk); return; }
             }
 
-            const full = st.hasUnreadable || st.needsResample || st.varSelsOverflow;
+            const full = ownerSt.hasUnreadable || ownerSt.needsResample || ownerSt.varSelsOverflow;
             let step = 0;
 
-            while (visited < LIMITS.sampleDom && st.sampled.size < LIMITS.sampled) {
+            while (visited < LIMITS.sampleDom && ownerSt.sampled.size < LIMITS.sampled) {
                 if ((step & 15) === 0 && (step > 0 || idle) && (isInputPending() || performance.now() >= sliceEnd || (!idle && step >= LIMITS.chunk))) {
                     nextBg(chunk);
                     return;
@@ -856,15 +930,15 @@
                 }
                 else if (full && !SKIP_TAGS.has(el.localName)) {
                     const key = elemHash(el, el.parentElement ? el.parentElement.nodeName : "", stl);
-                    if (!st.sampled.has(key) && hasDirectText(el)) {
-                        st.sampled.add(key);
+                    if (!ownerSt.sampled.has(key) && hasDirectText(el)) {
+                        ownerSt.sampled.add(key);
                         if (registerComputed(computedFamily(el), el, editorState)) added = true;
                     }
                 }
             }
 
-            if (added && (isInputPending() || performance.now() >= sliceEnd)) {
-                nextBg(() => { if (cfg) finish(); else if (st) st.sampling = false; });
+            if (added && (isInputPending() || performance.now() >= sliceEnd - 2)) {
+                nextBg(() => { if (cfg && st === ownerSt) finish(); else ownerSt.sampling = false; });
                 return;
             }
             finish();
@@ -926,18 +1000,66 @@
         st.timer = setTimeout(() => { st.timer = 0; run(); }, delay);
     }
 
+    function finishCssomStream(ownerSt) {
+        const changed = ownerSt.scanChanged | readPageFaces();
+        ownerSt.scanChanged = false;
+        editorPresentCache = editorRootsCache = null;
+
+        flushLearn();
+        if (changed || ownerSt.syncJs) rebuild();
+        if (changed && ownerSt.faceRules.length) deleteFontFaces();
+        const needFull = !ownerSt.sampledOnce || ownerSt.needsResample;
+        if (needFull || ownerSt.pendingVarSels.size) sample(!needFull);
+    }
+
+    function scheduleCssomStream() {
+        const ownerSt = st;
+        if (!cfg || !ownerSt || ownerSt.scanStreaming || !ownerSt.scanQueue.length) return;
+        ownerSt.scanStreaming = true;
+        const cssomChunk = deadline => {
+            if (!cfg || st !== ownerSt) return;
+            ownerSt.scanStreaming = false;
+            editorPresentCache = editorRootsCache = null;
+            const idle = !!(deadline && typeof deadline.timeRemaining === "function" && !deadline.didTimeout);
+            const sliceMs = idle ? Math.max(0, Math.min(8, deadline.timeRemaining() - 2)) : 6;
+            const sliceEnd = performance.now() + sliceMs;
+            if (stepScan(sliceEnd, true)) ownerSt.scanChanged = true;
+            editorPresentCache = editorRootsCache = null;
+
+            if (ownerSt.scanQueue.length) {
+                scheduleCssomStream();
+                return;
+            }
+            if (isInputPending() || performance.now() >= sliceEnd - 2) {
+                nextBg(() => { if (cfg && st === ownerSt) finishCssomStream(ownerSt); });
+                return;
+            }
+            finishCssomStream(ownerSt);
+        };
+        nextBg(cssomChunk);
+    }
+
     function run() {
         if (!cfg) return;
         st.winCount++;
+        if (st.scanStreaming) { enqueueLists(document); return; }
         editorPresentCache = editorRootsCache = null;
-        const changed = scanLists(document) | readPageFaces();
+        enqueueLists(document);
+        const scanDelta = stepScan(performance.now() + 5, false);
+        const changed = scanDelta | readPageFaces();
         editorPresentCache = editorRootsCache = null;
 
         flushLearn();
         if (cfg.settings.mono.textarea) syncTextareaMirrors();
         if (changed || !st.lastCssSig || !st.bodyCat || st.syncJs) rebuild();
         if (changed && st.faceRules.length) deleteFontFaces();
-        if (changed || !st.sampledOnce || st.needsResample) sample();
+        if (st.scanQueue.length) {
+            if (scanDelta) st.scanChanged = true;
+            scheduleCssomStream();
+        }
+        else if (changed || !st.sampledOnce || st.needsResample) {
+            sample(false);
+        }
         st.initialDone = true;
     }
 

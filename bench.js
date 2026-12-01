@@ -19,6 +19,9 @@
             fontsForEachCalls: 0,
             replaceSyncCalls: 0, replaceSyncMs: 0,
             cssTextGets: 0, cssTextMs: 0,
+            ruleStyleGets: 0, ruleStyleMs: 0,
+            ruleSelGets: 0, ruleSelMs: 0,
+            styleMapGets: 0, styleMapMs: 0,
             idleCallbacks: 0, idleJsMs: 0, maxChunkMs: 0
         };
     }
@@ -97,23 +100,27 @@
             });
         }
 
-        if (win.CSSStyleDeclaration && win.CSSStyleDeclaration.prototype) {
-            const desc = Object.getOwnPropertyDescriptor(win.CSSStyleDeclaration.prototype, "cssText");
-            if (desc && desc.get) {
-                Object.defineProperty(win.CSSStyleDeclaration.prototype, "cssText", {
-                    configurable: true,
-                    get() {
-                        const t0 = performance.now();
-                        const v = desc.get.call(this);
-                        stats.cssTextGets++;
-                        stats.cssTextMs += performance.now() - t0;
-                        return v;
-                    },
-                    set: desc.set
-                });
-                cleanups.push(() => Object.defineProperty(win.CSSStyleDeclaration.prototype, "cssText", desc));
-            }
-        }
+        const wrapGetter = (proto, prop, countKey, msKey) => {
+            const desc = proto && Object.getOwnPropertyDescriptor(proto, prop);
+            if (!desc || !desc.get) return;
+            Object.defineProperty(proto, prop, {
+                configurable: true,
+                get() {
+                    const t0 = performance.now();
+                    const v = desc.get.call(this);
+                    stats[countKey]++;
+                    stats[msKey] += performance.now() - t0;
+                    return v;
+                },
+                set: desc.set
+            });
+            cleanups.push(() => Object.defineProperty(proto, prop, desc));
+        };
+
+        wrapGetter(win.CSSStyleDeclaration && win.CSSStyleDeclaration.prototype, "cssText", "cssTextGets", "cssTextMs");
+        wrapGetter(win.CSSStyleRule && win.CSSStyleRule.prototype, "style", "ruleStyleGets", "ruleStyleMs");
+        wrapGetter(win.CSSStyleRule && win.CSSStyleRule.prototype, "selectorText", "ruleSelGets", "ruleSelMs");
+        wrapGetter(win.CSSStyleRule && win.CSSStyleRule.prototype, "styleMap", "styleMapGets", "styleMapMs");
 
         if (typeof win.requestIdleCallback === "function") {
             wrapMethod(win, "requestIdleCallback", function (orig, args) {
@@ -234,6 +241,9 @@
                 fontsForEachCalls: stats.fontsForEachCalls,
                 replaceSyncCalls: stats.replaceSyncCalls, replaceSyncMs: round(stats.replaceSyncMs),
                 cssTextGets: stats.cssTextGets, cssTextMs: round(stats.cssTextMs),
+                ruleStyleGets: stats.ruleStyleGets, ruleStyleMs: round(stats.ruleStyleMs),
+                ruleSelGets: stats.ruleSelGets, ruleSelMs: round(stats.ruleSelMs),
+                styleMapGets: stats.styleMapGets, styleMapMs: round(stats.styleMapMs),
                 idleCallbacks: stats.idleCallbacks, idleJsMs: round(stats.idleJsMs),
                 maxChunkMs: round(stats.maxChunkMs)
             }
@@ -400,10 +410,26 @@
         return { ...out, commonChurnMs: round(performance.now() - t0) };
     }
 
+    async function runLargeCssStress({ commonSrc, contentSrc }) {
+        const parts = [`:root{${Array.from({ length: 120 }, (_, i) => `--rv-${i}:"RootF${i}",sans-serif;--rc-${i}:${i}px`).join(";")}}`];
+        for (let i = 0; i < 10000; i++) {
+            if (i % 250 === 0) parts.push(`.lg-ff-${i}{font-family:"StreamFace${i}",sans-serif;color:#111}`);
+            else if (i % 300 === 0) parts.push(`.lg-pv-${i}{font:var(--rv-0, 16px "PendStream${i}", sans-serif);padding:2px}`);
+            else if (i % 20 === 0) parts.push(`.lg-tw-${i}{--tw-${i}:1px;padding:4px;color:#333}`);
+            else parts.push(`.lg-c-${i}{padding:4px;margin:2px;color:#${(i % 899) + 100}}`);
+        }
+        return await runFrameScenario(
+            `<!doctype html><html><head></head><body><p class="lg-ff-0">a</p><p class="lg-pv-300">b</p></body></html>`,
+            parts.join("\n"),
+            { commonSrc, contentSrc, waitMs: 700 }
+        );
+    }
+
     self.RMEBench = {
         runLive: opts => runOnWindow(window, opts),
         runWeakSpots,
         runReportStress,
-        runAllocStress
+        runAllocStress,
+        runLargeCssStress
     };
 })();
