@@ -20,6 +20,7 @@
     const VAR_SCOPE = /^(?::root|:host|html|body)\b|^:(?:where|is)\(\s*(?::root|:host|html|body)\b/i;
     const SAFE_VAR_PROP = /^--[a-zA-Z0-9_-]{1,120}$/;
     const PRE_WS = /^(pre|break-spaces)/;
+    const SKIP_SUBTREE = new Set(["svg", "script", "style", "noscript", "template", "head"]);
     const SKIP_TAGS = new Set([
         "svg", "path", "circle", "rect", "polygon", "line", "polyline", "ellipse", "g", "use", "defs",
         "clippath", "lineargradient", "radialgradient", "stop", "mask", "pattern", "symbol", "marker",
@@ -73,9 +74,12 @@
         sel: { sans: new Set(), serif: new Set(), mono: new Set() },
         vars: [],
         varSels: new Set(),
+        pendingVarSels: new Set(),
         newVarSels: new Set(),
         varSelsOverflow: false,
+        touchesEditor: new Map(),
         sampled: new Set(),
+        checkedUnknownFaces: new Set(),
         hasUnreadable: false,
         sampledOnce: false,
         needsResample: false,
@@ -161,7 +165,20 @@
     const inEditor = el => !!cfg.protectSel && el.closest(cfg.protectSel) !== null;
     const safeSelector = sel => !!sel && sel.length <= LIMITS.selectorLen && !/[{};@\\]/.test(sel);
 
+    const hasCsm = typeof Element !== "undefined" && typeof Element.prototype.computedStyleMap === "function";
+    function computedFamily(el) {
+        if (hasCsm) {
+            try {
+                const v = el.computedStyleMap().get("font-family");
+                if (v) return v.toString();
+            }
+            catch {}
+        }
+        return getComputedStyle(el).fontFamily;
+    }
+
     let editorPresentCache = null;
+    let editorRootsCache = null;
     function hasEditor() {
         if (page.lateNames.size > 0) return true;
         if (!cfg || !cfg.settings.editors.protect || !cfg.editorRootSel) return false;
@@ -171,15 +188,30 @@
 
     function ruleTouchesEditor(sel) {
         if (!cfg.protectSel || !sel || sel === "*" || sel.length > LIMITS.selectorLen || VAR_SCOPE.test(sel)) return false;
+        if (st.touchesEditor.has(sel)) return st.touchesEditor.get(sel);
+        let hit = false;
         try {
-            let n = 0;
-            for (const el of document.querySelectorAll(sel)) {
-                if (inEditor(el)) return true;
-                if (++n >= LIMITS.touchChecks) break;
+            if (!editorRootsCache) editorRootsCache = document.querySelectorAll(cfg.protectSel);
+            if (!editorRootsCache.length) return false;
+            if (!/[\s>+~]/.test(sel)) {
+                for (let i = 0; i < editorRootsCache.length; i++) {
+                    const r = editorRootsCache[i];
+                    if (r.matches(sel) || r.querySelector(sel)) { hit = true; break; }
+                }
+            }
+            else {
+                let n = 0;
+                for (const el of document.querySelectorAll(sel)) {
+                    for (let i = 0; i < editorRootsCache.length; i++) {
+                        if (editorRootsCache[i].contains(el)) { hit = true; break; }
+                    }
+                    if (hit || ++n >= LIMITS.touchChecks) break;
+                }
             }
         }
         catch {}
-        return false;
+        if (st.touchesEditor.size < LIMITS.analysis) st.touchesEditor.set(sel, hit);
+        return hit;
     }
 
     function registerFace(name, lower, cat, defer) {
@@ -238,6 +270,7 @@
         if (st.varSels.size < 200) {
             if (!st.varSels.has(sel)) {
                 st.varSels.add(sel);
+                st.pendingVarSels.add(sel);
                 if (st.sampled.size) st.newVarSels.add(sel);
             }
         }
@@ -267,7 +300,8 @@
             }
         }
         else if ((style.font && style.font.includes("var(")) ||
-            (!ff && !style.font && style.length >= 12 && typeof style.cssText === "string" && style.cssText.includes("font-family:"))) {
+            (!ff && !style.font && style.length >= 12 &&
+                (rule.styleMap ? rule.styleMap.has("font-family") : typeof style.cssText === "string" && style.cssText.includes("font-family:")))) {
             addVarSel(sel);
         }
 
@@ -443,7 +477,10 @@
             if (!cfg.chosenLower.has(lower) && !st.faces.has(lower) && !page.lateNames.has(lower) && !F.isReservedFamily(lower)) {
                 const cat = F.classifyName(lower, cfg.matchers);
                 if (registerFace(family, lower, cat, st.initialDone && hasEditor())) changed = true;
-                else if (!cat) st.needsResample = true;
+                else if (!cat && !st.checkedUnknownFaces.has(lower)) {
+                    st.checkedUnknownFaces.add(lower);
+                    st.needsResample = true;
+                }
             }
         }
         return changed;
@@ -526,7 +563,7 @@
         out.push(...st.vars);
 
         if (!st.bodyCat && document.body) {
-            const a = analyze(getComputedStyle(document.body).fontFamily);
+            const a = analyze(computedFamily(document.body));
             if (a && isCat(a.cat)) st.bodyCat = a.cat;
         }
         if (st.bodyCat) out.push(`html,body{font-family:${familyOf(st.bodyCat)}!important}`);
@@ -557,7 +594,13 @@
     function nextElement(cursor) {
         while (cursor.walker || cursor.stack.length) {
             if (!cursor.walker) cursor.walker = document.createTreeWalker(cursor.stack.pop(), 1);
-            const el = cursor.walker.nextNode();
+            const tw = cursor.walker;
+            let el = tw.nextNode();
+            while (el && SKIP_SUBTREE.has(el.localName)) {
+                let n = tw.nextSibling();
+                while (!n && tw.parentNode()) n = tw.nextSibling();
+                el = n;
+            }
             if (el) {
                 if (el.shadowRoot) cursor.stack.push(el.shadowRoot);
                 return el;
@@ -572,20 +615,25 @@
         for (let n = 0, el; n < limit && (el = nextElement(cursor)); n++) fn(el);
     }
 
-    function hashMix(h, s) {
+    function hashPair(h1, h2, s) {
         const cap = s.length < 512 ? s.length : 512;
-        h = Math.imul(h ^ s.length, 0x01000193);
-        for (let i = 0; i < cap; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193);
-        return h;
+        h1 = Math.imul(h1 ^ s.length, 0x01000193);
+        h2 = Math.imul(h2 ^ s.length, 0x01000193);
+        for (let i = 0; i < cap; i++) {
+            const c = s.charCodeAt(i);
+            h1 = Math.imul(h1 ^ c, 0x01000193);
+            h2 = Math.imul(h2 ^ c, 0x85ebca6b);
+        }
+        return [h1, h2];
     }
 
-    function elemHash(el, extra = "") {
+    function elemHash(el, extra = "", stl = el.getAttribute("style") || "") {
         const tag = el.nodeName;
         const cls = typeof el.className === "string" ? el.className : (el.getAttribute("class") || "");
-        const stl = el.getAttribute("style") || "";
-        let h1 = hashMix(hashMix(hashMix(0x811c9dc5, tag), cls), stl);
-        let h2 = hashMix(hashMix(hashMix(0x9e3779b9, stl), cls), tag);
-        if (extra) { h1 = hashMix(h1, extra); h2 = hashMix(h2, extra); }
+        let [h1, h2] = hashPair(0x811c9dc5, 0x9e3779b9, tag);
+        if (cls) [h1, h2] = hashPair(h1, h2, cls);
+        if (stl) [h1, h2] = hashPair(h1, h2, stl);
+        if (extra) [h1, h2] = hashPair(h1, h2, extra);
         return (h1 >>> 0) * 2097152 + (h2 >>> 11);
     }
 
@@ -596,19 +644,21 @@
         return registerNames(a, defer);
     }
 
-    function processElement(el, editorState, forceComputed = false, bypassCache = false) {
+    function processElement(el, editorState, forceComputed = false, bypassCache = false, stl = null) {
         if (st.sampled.size >= LIMITS.sampled || SKIP_TAGS.has(el.localName)) return false;
-        const key = elemHash(el, el.parentElement ? el.parentElement.nodeName : "");
+        const styleAttr = stl !== null ? stl : (el.getAttribute("style") || "");
+        const key = elemHash(el, el.parentElement ? el.parentElement.nodeName : "", styleAttr);
         if (!bypassCache && st.sampled.has(key)) return false;
         st.sampled.add(key);
 
         if (!forceComputed) {
+            if (!styleAttr.includes("font")) return false;
             const stInline = el.style;
             const iff = stInline && stInline.fontFamily;
             if (iff && !iff.includes("var(")) return registerComputed(iff, el, editorState);
             if (!iff && !(stInline && stInline.font)) return false;
         }
-        return registerComputed(getComputedStyle(el).fontFamily, el, editorState);
+        return registerComputed(computedFamily(el), el, editorState);
     }
 
     function flushLearn() {
@@ -646,27 +696,49 @@
         if (added) commit();
     }
 
-    const nextIdle = typeof requestIdleCallback === "function"
+    const nextBg = typeof requestIdleCallback === "function"
         ? fn => requestIdleCallback(fn, { timeout: 250 })
-        : fn => setTimeout(() => fn(null), 0);
+        : typeof scheduler === "object" && scheduler && typeof scheduler.postTask === "function"
+            ? fn => scheduler.postTask(fn, { priority: "background" })
+            : fn => setTimeout(fn, 0);
+    const isInputPending = typeof navigator === "object" && navigator.scheduling && typeof navigator.scheduling.isInputPending === "function"
+        ? () => navigator.scheduling.isInputPending()
+        : () => false;
 
-    function sampleVarSelectors(editorState) {
-        if (!st.varSels.size) return false;
+    function sampleVarSlice(queue, pos, editorState, overBudget) {
         let added = false;
-        for (const sel of st.varSels) {
-            const fresh = st.newVarSels.has(sel);
-            try {
-                let n = 0;
-                for (const el of document.querySelectorAll(sel)) {
-                    if (processElement(el, editorState, true, fresh)) added = true;
-                    if (++n >= 16 || st.sampled.size >= LIMITS.sampled) break;
+        while (pos.i < queue.length && st.sampled.size < LIMITS.sampled) {
+            if (!pos.active) {
+                if (pos.steps > 0 && overBudget()) return { added, done: false };
+                const batch = queue.slice(pos.i, pos.i + 8);
+                pos.i += 8;
+                pos.steps++;
+                let hit = true;
+                if (batch.length > 1) {
+                    try { hit = !!document.querySelector(batch.join(",")); } catch {}
                 }
+                if (!hit) continue;
+                pos.active = batch;
+                pos.j = 0;
             }
-            catch {}
-            if (st.sampled.size >= LIMITS.sampled) break;
+            while (pos.j < pos.active.length && st.sampled.size < LIMITS.sampled) {
+                if (pos.steps > 0 && overBudget()) return { added, done: false };
+                const sel = pos.active[pos.j++];
+                const fresh = st.newVarSels.has(sel);
+                pos.steps++;
+                try {
+                    let n = 0;
+                    for (const el of document.querySelectorAll(sel)) {
+                        if (processElement(el, editorState, true, fresh)) added = true;
+                        if (++n >= 16 || st.sampled.size >= LIMITS.sampled) break;
+                    }
+                }
+                catch {}
+            }
+            pos.active = null;
         }
         st.newVarSels.clear();
-        return added;
+        return { added, done: true };
     }
 
     function sample() {
@@ -678,39 +750,66 @@
         st.sampledOnce = true;
 
         const cursor = { stack: [document.body], walker: null };
-        let visited = 0, added = false, varsDone = false;
+        const varQueue = st.pendingVarSels.size ? [...st.pendingVarSels] : null;
+        if (varQueue) st.pendingVarSels.clear();
+        const varPos = { i: 0, j: 0, active: null, steps: 0 };
+        let varsDone = !varQueue, visited = 0, added = false;
 
-        const chunk = deadline => {
-            if (!cfg) return;
-            editorPresentCache = null;
-            const editorState = hasEditor() ? null : false;
-            if (!varsDone) {
-                varsDone = true;
-                if (sampleVarSelectors(editorState)) added = true;
-            }
-            const full = st.hasUnreadable || st.needsResample || st.varSelsOverflow;
-            const idle = !!(deadline && !deadline.didTimeout);
-            let step = 0, el = null;
-
-            while (visited < LIMITS.sampleDom && st.sampled.size < LIMITS.sampled &&
-                (idle ? (step === 0 || deadline.timeRemaining() > 3) : step < LIMITS.chunk) &&
-                (el = nextElement(cursor))) {
-                visited++;
-                step++;
-                if (el.shadowRoot && scanShadowRoot(el.shadowRoot)) added = true;
-                const inlineFont = el.hasAttribute("style") && el.style && (el.style.fontFamily || el.style.font);
-                if ((inlineFont || (full && !SKIP_TAGS.has(el.localName) && hasDirectText(el))) && processElement(el, editorState, full)) added = true;
-            }
-
-            if (el && visited < LIMITS.sampleDom && st.sampled.size < LIMITS.sampled) { nextIdle(chunk); return; }
-
+        const finish = () => {
+            if (!st) return;
             st.sampling = false;
             st.needsResample = false;
             flushLearn();
             if (added) commit();
             if (st.sampleAgain) { st.sampleAgain = false; sample(); }
         };
-        nextIdle(chunk);
+
+        const chunk = deadline => {
+            if (!cfg || !st) return;
+            editorPresentCache = editorRootsCache = null;
+            const editorState = hasEditor() ? null : false;
+            const idle = !!(deadline && typeof deadline.timeRemaining === "function" && !deadline.didTimeout);
+            const sliceMs = idle ? Math.max(0, Math.min(10, deadline.timeRemaining() - 2)) : 8;
+            const sliceEnd = performance.now() + sliceMs;
+            const overBudget = () => isInputPending() || performance.now() >= sliceEnd;
+
+            if (!varsDone) {
+                varPos.steps = 0;
+                const res = sampleVarSlice(varQueue, varPos, editorState, overBudget);
+                if (res.added) added = true;
+                if (!res.done) { nextBg(chunk); return; }
+                varsDone = true;
+                if (varPos.steps > 0 && overBudget()) { nextBg(chunk); return; }
+            }
+
+            const full = st.hasUnreadable || st.needsResample || st.varSelsOverflow;
+            let step = 0;
+
+            while (visited < LIMITS.sampleDom && st.sampled.size < LIMITS.sampled) {
+                if ((step & 15) === 0 && (step > 0 || idle) && (overBudget() || (!idle && step >= LIMITS.chunk))) {
+                    nextBg(chunk);
+                    return;
+                }
+                const el = nextElement(cursor);
+                if (!el) break;
+                visited++;
+                step++;
+                if (el.shadowRoot && scanShadowRoot(el.shadowRoot)) added = true;
+                const stl = el.hasAttribute("style") ? el.getAttribute("style") : "";
+                const hasInlineFont = !!stl && stl.includes("font") && el.style && (el.style.fontFamily || el.style.font);
+                if ((hasInlineFont || (full && !SKIP_TAGS.has(el.localName) && hasDirectText(el))) &&
+                    processElement(el, editorState, full, false, stl)) {
+                    added = true;
+                }
+            }
+
+            if (added && (isInputPending() || performance.now() >= sliceEnd)) {
+                nextBg(() => { if (cfg) finish(); else if (st) st.sampling = false; });
+                return;
+            }
+            finish();
+        };
+        nextBg(chunk);
     }
 
     const clearTextareaMirrors = () => {
@@ -770,9 +869,9 @@
     function run() {
         if (!cfg) return;
         st.winCount++;
-        editorPresentCache = null;
+        editorPresentCache = editorRootsCache = null;
         const changed = scanLists(document) | readPageFaces();
-        editorPresentCache = null;
+        editorPresentCache = editorRootsCache = null;
 
         flushLearn();
         if (cfg.settings.mono.textarea) syncTextareaMirrors();
@@ -877,7 +976,7 @@
             const name = describe(el);
             if (found.has(name)) found.get(name).count++; else found.set(name, { sample: name, count: 1 });
         };
-        const isMono = el => { const a = el && analyze(getComputedStyle(el).fontFamily); return !!a && a.cat === "mono"; };
+        const isMono = el => { const a = el && analyze(computedFamily(el)); return !!a && a.cat === "mono"; };
 
         try {
             if (rootSel) document.querySelectorAll(rootSel).forEach(add);
@@ -896,7 +995,7 @@
             if (n.nodeType === 3 && /\S/.test(n.nodeValue)) return true;
         }
         const t = el.localName;
-        return t === "input" || t === "textarea" || t === "select" || el.isContentEditable;
+        return t === "input" || t === "textarea" || t === "select" || (el.hasAttribute("contenteditable") && el.isContentEditable);
     }
 
     function findUnknownFonts() {
@@ -906,14 +1005,16 @@
 
         walkElements(root, LIMITS.reportDom, el => {
             if (SKIP_TAGS.has(el.localName) || !hasDirectText(el)) return;
+            const stl = el.getAttribute("style") || "";
             let ff;
-            const iff = el.hasAttribute("style") && el.style && el.style.fontFamily;
+            const iff = stl.includes("font") && el.style && el.style.fontFamily;
             if (iff && !iff.includes("var(")) ff = iff;
             else {
-                const key = elemHash(el, el.parentElement ? el.parentElement.nodeName : "");
+                const cls = typeof el.className === "string" ? el.className : (el.getAttribute("class") || "");
+                const key = `${el.nodeName}\0${cls}\0${stl}\0${el.parentElement ? el.parentElement.nodeName : ""}`;
                 ff = byShape.get(key);
                 if (ff === undefined) {
-                    ff = getComputedStyle(el).fontFamily;
+                    ff = computedFamily(el);
                     byShape.set(key, ff);
                 }
             }

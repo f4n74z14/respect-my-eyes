@@ -30,7 +30,7 @@ const PAGE_CSS = `
   @page { font-family: Arial; }
 `;
 
-function setup({ settings, bf, hints, fonts = [], editor = false, host = "https://site.test/" }) {
+function setup({ settings, bf, hints, fonts = [], editor = false, host = "https://site.test/", beforeEval }) {
   const dom = new JSDOM(`<!doctype html><html><head><style id="s">${PAGE_CSS}</style></head><body>
       <h1>t</h1><div id="inl" style="font-family: Quuxface, serif">q</div><i class="fa"></i><code class="hl">x</code><p class="brandy">b</p><p class="plain">p</p><p class="wh">w</p><p class="wide">w</p></body></html>`,
     { url: host, runScripts: "outside-only", pretendToBeVisual: true });
@@ -102,6 +102,7 @@ function setup({ settings, bf, hints, fonts = [], editor = false, host = "https:
       onChanged: { addListener: fn => listeners.push(fn) }
     }
   };
+  if (beforeEval) beforeEval(w);
   w.eval(common);
   w.eval(content);
   return { w, store, listeners, sheets: () => adopted.map(s => s.text), adopted: () => adopted };
@@ -623,6 +624,50 @@ const BF = { available: true, standard: "Times New Roman", serif: "Georgia", san
   await wait(250);
   const faceAfter = (trackEnv.sheets()[1].match(/font-weight:1 599/g) || []).length;
   assert.strictEqual(faceAfter, 1, "trackOwnFaces marks recreated FontFaces even when fonts.size does not grow");
+
+  // --- 17. Typed OM (styleMap / computedStyleMap) fast paths and SVG subtree skipping ---
+  let styleMapChecked = false, csmCalls = 0;
+  const omEnv = setup({
+    settings: undefined,
+    bf: BF,
+    beforeEval: w => {
+      w.Element.prototype.computedStyleMap = function () {
+        csmCalls++;
+        const el = this;
+        return {
+          get: prop => prop === "font-family" && el.classList && el.classList.contains("csm-target")
+            ? { toString: () => '"TypedOMFace", sans-serif' }
+            : null
+        };
+      };
+    }
+  });
+  await wait(350);
+  const omTarget = omEnv.w.document.createElement("p");
+  omTarget.className = "csm-target";
+  omTarget.textContent = "typed om";
+  const svgTree = omEnv.w.document.createElement("svg");
+  svgTree.innerHTML = '<g><text style="font-family: \'SvgHiddenFace\', serif">hi</text></g>';
+  omEnv.w.document.body.append(svgTree, omTarget);
+  const smRule = {
+    selectorText: ".csm-target",
+    style: { fontFamily: "", font: "", length: 14, get cssText() { throw new Error("styleMap should avoid cssText"); }, getPropertyValue: () => "" },
+    styleMap: { has: prop => { if (prop === "font-family") { styleMapChecked = true; return true; } return false; } }
+  };
+  Object.setPrototypeOf(smRule, omEnv.w.CSSStyleRule.prototype);
+  const smSheet = { cssRules: [smRule] };
+  Object.defineProperty(omEnv.w.document, "adoptedStyleSheets", {
+    get: () => [smSheet, ...omEnv.adopted()],
+    set: () => {},
+    configurable: true
+  });
+  const smTrig = omEnv.w.document.createElement("style");
+  smTrig.textContent = ".sm-trig { font-family: Arial; }";
+  omEnv.w.document.head.appendChild(smTrig);
+  await wait(400);
+  assert.strictEqual(styleMapChecked, true, "rule.styleMap.has('font-family') replaces cssText serialization");
+  assert.ok(csmCalls > 0 && omEnv.sheets()[1].includes('font-family:"TypedOMFace"'), "computedStyleMap resolves pending var font stacks");
+  assert.ok(!omEnv.sheets()[1].includes("SvgHiddenFace"), "SVG subtrees are skipped cleanly");
 
   console.log("content.test.js: all checks passed");
 })().catch(e => { console.error(e); process.exit(1); });
