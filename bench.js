@@ -137,22 +137,6 @@
             });
         }
 
-        if (win.scheduler && typeof win.scheduler.postTask === "function") {
-            wrapMethod(win.scheduler, "postTask", function (orig, args) {
-                const cb = args[0];
-                args[0] = () => {
-                    const t0 = performance.now();
-                    const r = cb();
-                    const dt = performance.now() - t0;
-                    stats.idleCallbacks++;
-                    stats.idleJsMs += dt;
-                    if (dt > stats.maxChunkMs) stats.maxChunkMs = dt;
-                    return r;
-                };
-                return orig.apply(this, args);
-            });
-        }
-
         return () => { for (const fn of cleanups) try { fn(); } catch {} };
     }
 

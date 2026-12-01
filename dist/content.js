@@ -21,12 +21,6 @@
     const SAFE_VAR_PROP = /^--[a-zA-Z0-9_-]{1,120}$/;
     const PRE_WS = /^(pre|break-spaces)/;
     const SKIP_SUBTREE = new Set(["svg", "script", "style", "noscript", "template", "head"]);
-    const SKIP_TAGS = new Set([
-        "svg", "path", "circle", "rect", "polygon", "line", "polyline", "ellipse", "g", "use", "defs",
-        "clippath", "lineargradient", "radialgradient", "stop", "mask", "pattern", "symbol", "marker",
-        "img", "picture", "source", "track", "video", "audio", "canvas", "br", "hr", "wbr",
-        "script", "style", "link", "meta", "noscript", "template", "head", "title", "base"
-    ]);
     const isStyleLink = n => n && n.nodeName === "LINK" && (!!n.sheet || /\bstylesheet\b/i.test(n.rel || ""));
     const { CSSStyleRule: CStyle, CSSFontFaceRule: CFace, CSSImportRule: CImport, CSSKeyframesRule: CKey } = self;
 
@@ -304,12 +298,9 @@
         if (sm && !sm.has("font-family")) {
             if (sm.size === 0) return "";
             const sel = resolveRuleSel(rule, parentSel);
-            if (sel) {
-                const c0 = sel.charCodeAt(0);
-                if ((c0 === 58 || c0 === 104 || c0 === 98 || c0 === 72 || c0 === 66) && VAR_SCOPE.test(sel)) {
-                    const style = rule.style;
-                    if (style.length) overrideCustomProps(style, sel);
-                }
+            if (sel && VAR_SCOPE.test(sel)) {
+                const style = rule.style;
+                if (style.length) overrideCustomProps(style, sel);
             }
             return sel || "";
         }
@@ -340,12 +331,7 @@
             addVarSel(sel);
         }
 
-        if (sel && style.length) {
-            const c0 = sel.charCodeAt(0);
-            if ((c0 === 58 || c0 === 104 || c0 === 98 || c0 === 72 || c0 === 66) && VAR_SCOPE.test(sel)) {
-                overrideCustomProps(style, sel);
-            }
-        }
+        if (sel && style.length && VAR_SCOPE.test(sel)) overrideCustomProps(style, sel);
         return sel || "";
     }
 
@@ -360,7 +346,7 @@
         if (!sheet || ourSheets.has(sheet) || st.unreadable.has(sheet) || st.scanSeen.has(sheet)) return;
         if (st.scanSheets >= LIMITS.sheetsPerScan) return;
         st.scanSeen.add(sheet);
-        st.scanQueue.push({ list: null, idx: 0, start: 0, parent: sheet, sheet, depth, parentSel: "" });
+        st.scanQueue.push({ list: null, idx: 0, parent: sheet, sheet, depth, parentSel: "" });
     }
 
     function enqueueList(list) {
@@ -399,7 +385,7 @@
                 const start = st.processed.get(sheet) || 0;
                 if (!rules || (st.processed.has(sheet) && rules.length === start)) { q.pop(); continue; }
                 fr.list = rules;
-                fr.idx = fr.start = start;
+                fr.idx = start;
             }
 
             const rules = fr.list;
@@ -420,7 +406,7 @@
                 if (nested && nested.length) {
                     if (!resolved) resolved = resolveRuleSel(rule, fr.parentSel);
                     const nextParent = safeSelector(resolved) && !resolved.includes("&") ? resolved : "";
-                    q.push({ list: nested, idx: 0, start: 0, parent: rule, sheet: null, depth: fr.depth + 1, parentSel: nextParent });
+                    q.push({ list: nested, idx: 0, parent: rule, sheet: null, depth: fr.depth + 1, parentSel: nextParent });
                 }
             }
             else if (isRule(rule, CFace, 5)) {
@@ -433,7 +419,7 @@
                 let nested = null;
                 try { nested = rule.cssRules; } catch {}
                 if (nested && nested.length) {
-                    q.push({ list: nested, idx: 0, start: 0, parent: rule, sheet: null, depth: fr.depth + 1, parentSel: fr.parentSel });
+                    q.push({ list: nested, idx: 0, parent: rule, sheet: null, depth: fr.depth + 1, parentSel: fr.parentSel });
                 }
             }
         }
@@ -762,21 +748,17 @@
         return registerNames(a, defer);
     }
 
-    function processElement(el, editorState, forceComputed = false, bypassCache = false, stl = null) {
-        if (st.sampled.size >= LIMITS.sampled || SKIP_TAGS.has(el.localName)) return false;
-        const styleAttr = stl !== null ? stl : (el.getAttribute("style") || "");
-        const key = elemHash(el, el.parentElement ? el.parentElement.nodeName : "", styleAttr);
+    function claimSample(el, stl, bypassCache) {
+        if (st.sampled.size >= LIMITS.sampled || SKIP_SUBTREE.has(el.localName) || el.namespaceURI === "http://www.w3.org/2000/svg") return false;
+        const key = elemHash(el, el.parentElement ? el.parentElement.nodeName : "", stl);
         if (!bypassCache && st.sampled.has(key)) return false;
         st.sampled.add(key);
+        return true;
+    }
 
-        if (!forceComputed) {
-            if (!styleAttr.includes("font")) return false;
-            const stInline = el.style;
-            const iff = stInline && stInline.fontFamily;
-            if (iff && !iff.includes("var(")) return registerComputed(iff, el, editorState);
-            if (!iff && !(stInline && stInline.font)) return false;
-        }
-        return registerComputed(computedFamily(el), el, editorState);
+    function sampleElement(el, editorState, bypassCache = false) {
+        return claimSample(el, el.getAttribute("style") || "", bypassCache) &&
+            registerComputed(computedFamily(el), el, editorState);
     }
 
     function flushLearn() {
@@ -808,7 +790,7 @@
         let added = false;
         walkElements(root, 2000, el => {
             if (el.shadowRoot && scanShadowRoot(el.shadowRoot)) added = true;
-            if (processElement(el, true, true)) added = true;
+            if (sampleElement(el, true)) added = true;
         });
         flushLearn();
         if (added) commit();
@@ -816,9 +798,7 @@
 
     const nextBg = typeof requestIdleCallback === "function"
         ? fn => requestIdleCallback(fn, { timeout: 250 })
-        : typeof scheduler === "object" && scheduler && typeof scheduler.postTask === "function"
-            ? fn => scheduler.postTask(fn, { priority: "background" })
-            : fn => setTimeout(fn, 0);
+        : fn => setTimeout(fn, 0);
     const isInputPending = typeof navigator === "object" && navigator.scheduling && typeof navigator.scheduling.isInputPending === "function"
         ? () => navigator.scheduling.isInputPending()
         : () => false;
@@ -847,7 +827,7 @@
                 try {
                     const list = document.querySelectorAll(sel);
                     for (let k = 0, lim = Math.min(list.length, 16); k < lim && st.sampled.size < LIMITS.sampled; k++) {
-                        if (processElement(list[k], editorState, true, fresh)) pos.added = true;
+                        if (sampleElement(list[k], editorState, fresh)) pos.added = true;
                     }
                 }
                 catch {}
@@ -923,17 +903,20 @@
                 visited++;
                 step++;
                 if (el.shadowRoot && scanShadowRoot(el.shadowRoot)) added = true;
-                const stl = el.hasAttribute("style") ? el.getAttribute("style") : "";
-                const hasInlineFont = !!stl && stl.includes("font") && el.style && (el.style.fontFamily || el.style.font);
-                if (hasInlineFont) {
-                    if (processElement(el, editorState, full, false, stl)) added = true;
-                }
-                else if (full && !SKIP_TAGS.has(el.localName)) {
-                    const key = elemHash(el, el.parentElement ? el.parentElement.nodeName : "", stl);
-                    if (!ownerSt.sampled.has(key) && hasDirectText(el)) {
-                        ownerSt.sampled.add(key);
-                        if (registerComputed(computedFamily(el), el, editorState)) added = true;
+                const stl = el.getAttribute("style") || "";
+                if (stl.includes("font")) {
+                    const stInline = el.style;
+                    const iff = stInline && stInline.fontFamily;
+                    if (iff || (stInline && stInline.font)) {
+                        if (claimSample(el, stl, false)) {
+                            const ff = !full && iff && !iff.includes("var(") ? iff : computedFamily(el);
+                            if (registerComputed(ff, el, editorState)) added = true;
+                        }
+                        continue;
                     }
+                }
+                if (full && hasDirectText(el) && claimSample(el, stl, false) && registerComputed(computedFamily(el), el, editorState)) {
+                    added = true;
                 }
             }
 
@@ -1183,8 +1166,8 @@
         const counts = new Map(), unknown = new Map(), byShape = new Map();
 
         walkElements(root, LIMITS.reportDom, el => {
-            if (SKIP_TAGS.has(el.localName) || !hasDirectText(el)) return;
-            const stl = el.hasAttribute("style") ? el.getAttribute("style") : "";
+            if (!hasDirectText(el)) return;
+            const stl = el.getAttribute("style") || "";
             let ff;
             const iff = stl && stl.includes("font") && el.style && el.style.fontFamily;
             if (iff && !iff.includes("var(")) ff = iff;

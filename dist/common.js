@@ -224,28 +224,14 @@
     const FONT_PROP = /font|family|typeface/i;
     const NON_FONT_PROP = /size|weight|style|height|spacing/i;
     const NON_FONT_START = /^[#.\d]|^-\d/;
-    const HAS_ASCII_LETTER = /[a-z]/i;
-    let unicodeLetterRe = null;
-
-    function hasLetter(value) {
-        if (HAS_ASCII_LETTER.test(value)) return true;
-        for (let i = 0; i < value.length; i++) {
-            if (value.charCodeAt(i) > 127) {
-                if (!unicodeLetterRe) unicodeLetterRe = /\p{L}/u;
-                return unicodeLetterRe.test(value);
-            }
-        }
-        return false;
-    }
+    const HAS_LETTER = /\p{L}/u;
 
     function looksLikeFontStack(value, prop) {
-        if (!value || NON_FONT_START.test(value) || BAD_STACK_CHARS.test(value) || !hasLetter(value)) return false;
+        if (!value || NON_FONT_START.test(value) || BAD_STACK_CHARS.test(value) || !HAS_LETTER.test(value)) return false;
         const fontProp = FONT_PROP.test(prop) && !NON_FONT_PROP.test(prop);
         if (fontProp) return true;
         const comma = value.lastIndexOf(",");
-        if (comma < 0) return !!GENERIC_CAT[norm(value)];
-        let tail = value.slice(comma + 1).trim();
-        if (tail.includes("!")) tail = tail.replace(IMP_SUFFIX, "");
+        const tail = (comma < 0 ? value : value.slice(comma + 1)).replace(IMP_SUFFIX, "");
         return !!GENERIC_CAT[norm(tail)];
     }
 
@@ -295,10 +281,6 @@
     function validSelector(sel) {
         sel = String(sel || "").trim();
         if (!sel || /[{};@\\]/.test(sel)) return false;
-        if (!sel.includes(",") && !/[()[\]"']/.test(sel)) {
-            try { return typeof CSS === "undefined" || !CSS.supports || CSS.supports(`selector(:is(${sel}))`); }
-            catch { return false; }
-        }
         const { parts, balanced, hasEmpty } = scanSelectorList(sel);
         if (!balanced || hasEmpty) return false;
         try {
