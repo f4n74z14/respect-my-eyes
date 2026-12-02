@@ -60,6 +60,7 @@
         scannedRoots: new WeakSet(),
         seenFaces: new WeakSet(),
         faces: new Map(),               // lower -> { name, cat }
+        webFaces: new Set(),            // lower names seen in document.fonts or @font-face rules
         pageFaces: new Map(),           // non-standard descriptors read from document.fonts
         jsFaces: new Map(),             // programmatic JS FontFaces (key -> descriptor)
         ourJs: new Map(),               // key -> FontFace[] injected into document.fonts
@@ -74,6 +75,7 @@
         touchesEditor: new Map(),
         sampled: new Set(),
         checkedUnknownFaces: new Set(),
+        cachedSiteKeys: new Set(),
         scanQueue: [],
         scanSeen: null,
         scanStreaming: false,
@@ -225,7 +227,7 @@
 
     function registerFace(name, lower, cat, defer) {
         if (!isCat(cat) || F.isReservedFamily(lower) || cfg.chosenLower.has(lower) || st.faces.has(lower) || page.lateNames.has(lower)) return false;
-        if (defer && cat === "mono" && !cfg.preFaces.has(lower)) {
+        if (defer && cat === "mono" && !cfg.baseKeys.has(lower) && !cfg.cachedCats.has(lower)) {
             if (page.lateNames.size < LIMITS.learnPerPage) {
                 page.lateNames.set(lower, name);
                 page.learnQueue.add(name);
@@ -457,7 +459,8 @@
             let family;
             try { family = norm(unquote(entry.rule.style.getPropertyValue("font-family"))); }
             catch { if (kept) kept.push(entry); continue; }
-            if (!st.faces.has(family) && !cfg.preFaces.has(family)) {
+            if (family) st.webFaces.add(family);
+            if (!st.faces.has(family) && !cfg.baseKeys.has(family) && !cfg.cachedCats.has(family)) {
                 if (kept) kept.push(entry);
                 continue;
             }
@@ -530,6 +533,7 @@
             const family = unquote(String(f.family || "")).slice(0, 200);
             const lower = norm(family);
             if (!lower) continue;
+            st.webFaces.add(lower);
 
             const weight = String(f.weight || "").slice(0, 40), style = String(f.style || "").slice(0, 40), stretch = String(f.stretch || "normal").slice(0, 40);
             const isJs = isJsFontFace(f, fonts);
@@ -562,7 +566,7 @@
             }
 
             if (!cfg.chosenLower.has(lower) && !st.faces.has(lower) && !page.lateNames.has(lower) && !F.isReservedFamily(lower)) {
-                const cat = F.classifyName(lower, cfg.matchers);
+                const cat = F.classifyName(lower, cfg.matchers) || cfg.cachedCats.get(lower);
                 if (registerFace(family, lower, cat, st.initialDone && hasEditor())) changed = true;
                 else if (!cat && !st.checkedUnknownFaces.has(lower)) {
                     st.checkedUnknownFaces.add(lower);
@@ -588,7 +592,7 @@
         st.jsFaces.forEach((pf, key) => {
             if (st.ourJs.has(key) || cfg.chosenLower.has(pf.lower) || page.lateNames.has(pf.lower)) return;
             const known = st.faces.get(pf.lower);
-            const cat = known ? known.cat : cfg.matchers.manual.get(pf.lower);
+            const cat = known ? known.cat : (cfg.matchers.manual.get(pf.lower) || cfg.cachedCats.get(pf.lower));
             if (!isCat(cat)) return;
 
             const created = [];
@@ -620,6 +624,14 @@
     function buildBaseCss() {
         const out = [];
         for (let i = 0; i < cfg.hintNames.length; i++) out.push(faceCss(cfg.hintNames[i], "mono"));
+        for (let i = 0; i < cfg.siteFaces.length; i++) {
+            const f = cfg.siteFaces[i];
+            if (f.weight) {
+                const css = F.fontFaceExtraCss(f.name, f.cat, cfg.fonts[f.cat].name, cfg.monoScale, f);
+                if (css) out.push(css);
+            }
+            else out.push(faceCss(f.name, f.cat));
+        }
         out.push(wrap(F.monoDefaultsCss(cfg)));
         if (cfg.protectSel) {
             out.push("@keyframes rme-seen{from{outline-offset:0}to{outline-offset:0}}", `${F.EDITOR_PROXY}{animation:rme-seen .001s}`);
@@ -629,11 +641,14 @@
 
     function buildSiteCss() {
         const out = [];
-        st.faces.forEach(f => out.push(faceCss(f.name, f.cat)));
+        st.faces.forEach((f, lower) => {
+            if (!cfg.baseKeys.has(lower)) out.push(faceCss(f.name, f.cat));
+        });
 
-        st.pageFaces.forEach(pf => {
+        st.pageFaces.forEach((pf, key) => {
+            if (cfg.baseKeys.has(key)) return;
             const known = st.faces.get(pf.lower);
-            const cat = known ? known.cat : cfg.matchers.manual.get(pf.lower);
+            const cat = known ? known.cat : (cfg.matchers.manual.get(pf.lower) || cfg.cachedCats.get(pf.lower));
             const variants = isCat(cat) && !cfg.chosenLower.has(pf.lower) && F.fontFaceVariants(cat, cfg.fonts[cat].name, cfg.monoScale, pf);
             if (!variants) return;
             const fam = F.cssQuote(pf.family);
@@ -679,6 +694,7 @@
         readPageFaces();
         rebuild();
         deleteFontFaces();
+        flushSiteFonts();
     }
 
     // -----------------------------------------------------------------------------------------------------------------
@@ -766,6 +782,28 @@
         const names = [...page.learnQueue].slice(0, LIMITS.learnPerPage);
         page.learnQueue.clear();
         try { Promise.resolve(chrome.runtime.sendMessage({ type: "rme:learn", host: location.hostname, names })).catch(() => {}); }
+        catch {}
+    }
+
+    function flushSiteFonts() {
+        if (!cfg || !st || st.cachedSiteKeys.size >= F.SITE_CACHE_LIMITS.names) return;
+        const out = [];
+        st.faces.forEach((f, lower) => {
+            if (!st.webFaces.has(lower) || out.length >= F.SITE_CACHE_LIMITS.names || cfg.baseKeys.has(lower) || st.cachedSiteKeys.has(lower)) return;
+            st.cachedSiteKeys.add(lower);
+            out.push([f.name, f.cat]);
+        });
+        st.pageFaces.forEach((pf, key) => {
+            if (out.length >= F.SITE_CACHE_LIMITS.names || cfg.baseKeys.has(key) || st.cachedSiteKeys.has(key)) return;
+            if (cfg.chosenLower.has(pf.lower) || page.lateNames.has(pf.lower)) return;
+            const known = st.faces.get(pf.lower);
+            const cat = known ? known.cat : (cfg.matchers.manual.get(pf.lower) || cfg.cachedCats.get(pf.lower));
+            if (!isCat(cat)) return;
+            st.cachedSiteKeys.add(key);
+            out.push([pf.family, cat, pf.weight, pf.style, pf.stretch]);
+        });
+        if (!out.length) return;
+        try { Promise.resolve(chrome.runtime.sendMessage({ type: "rme:cacheFonts", host: location.hostname, entries: out })).catch(() => {}); }
         catch {}
     }
 
@@ -866,6 +904,7 @@
             if (!varsOnly) ownerSt.needsResample = false;
             flushLearn();
             if (added) commit();
+            flushSiteFonts();
             if (ownerSt.sampleAgain) {
                 const fullAgain = ownerSt.sampleAgainFull;
                 ownerSt.sampleAgain = ownerSt.sampleAgainFull = false;
@@ -877,9 +916,7 @@
             if (!cfg || st !== ownerSt) return;
             editorPresentCache = editorRootsCache = null;
             const editorState = hasEditor() ? null : false;
-            const idle = !!(deadline && typeof deadline.timeRemaining === "function" && !deadline.didTimeout);
-            const sliceMs = idle ? Math.max(0, Math.min(10, deadline.timeRemaining() - 2)) : 8;
-            const sliceEnd = performance.now() + sliceMs;
+            const { idle, sliceEnd } = sliceBudget(deadline, 10, 8);
 
             if (!varsDone) {
                 varPos.steps = 0;
@@ -983,16 +1020,28 @@
         st.timer = setTimeout(() => { st.timer = 0; run(); }, delay);
     }
 
+    function sliceBudget(deadline, maxIdle, fallback) {
+        const idle = !!(deadline && typeof deadline.timeRemaining === "function" && !deadline.didTimeout);
+        const sliceMs = idle ? Math.max(0, Math.min(maxIdle, deadline.timeRemaining() - 2)) : fallback;
+        return { idle, sliceEnd: performance.now() + sliceMs };
+    }
+
+    function applyScanResults(changed, forceRebuild) {
+        editorPresentCache = editorRootsCache = null;
+        flushLearn();
+        if (forceRebuild && cfg.settings.mono.textarea) syncTextareaMirrors();
+        if (changed || forceRebuild || st.syncJs) rebuild();
+        if (changed && st.faceRules.length) deleteFontFaces();
+        if (changed) flushSiteFonts();
+    }
+
     function finishCssomStream(ownerSt) {
         const changed = ownerSt.scanChanged | readPageFaces();
         ownerSt.scanChanged = false;
-        editorPresentCache = editorRootsCache = null;
-
-        flushLearn();
-        if (changed || ownerSt.syncJs) rebuild();
-        if (changed && ownerSt.faceRules.length) deleteFontFaces();
+        applyScanResults(changed, false);
         const needFull = !ownerSt.sampledOnce || ownerSt.needsResample;
         if (needFull || ownerSt.pendingVarSels.size) sample(!needFull);
+        else flushSiteFonts();
     }
 
     function scheduleCssomStream() {
@@ -1003,9 +1052,7 @@
             if (!cfg || st !== ownerSt) return;
             ownerSt.scanStreaming = false;
             editorPresentCache = editorRootsCache = null;
-            const idle = !!(deadline && typeof deadline.timeRemaining === "function" && !deadline.didTimeout);
-            const sliceMs = idle ? Math.max(0, Math.min(8, deadline.timeRemaining() - 2)) : 6;
-            const sliceEnd = performance.now() + sliceMs;
+            const { sliceEnd } = sliceBudget(deadline, 8, 6);
             if (stepScan(sliceEnd, true)) ownerSt.scanChanged = true;
             editorPresentCache = editorRootsCache = null;
 
@@ -1030,12 +1077,8 @@
         enqueueLists(document);
         const scanDelta = stepScan(performance.now() + 5, false);
         const changed = scanDelta | readPageFaces();
-        editorPresentCache = editorRootsCache = null;
 
-        flushLearn();
-        if (cfg.settings.mono.textarea) syncTextareaMirrors();
-        if (changed || !st.lastCssSig || !st.bodyCat || st.syncJs) rebuild();
-        if (changed && st.faceRules.length) deleteFontFaces();
+        applyScanResults(changed, !st.lastCssSig || !st.bodyCat);
         if (st.scanQueue.length) {
             if (scanDelta) st.scanChanged = true;
             scheduleCssomStream();
@@ -1043,37 +1086,57 @@
         else if (changed || !st.sampledOnce || st.needsResample) {
             sample(false);
         }
-        st.initialDone = true;
+        else flushSiteFonts();
+        if (document.body) st.initialDone = true;
     }
 
     function listen() {
         if (page.listening) return;
         page.listening = true;
 
-        const start = () => {
-            schedule(0);
-            setTimeout(() => { if (cfg && st && !st.initialDone) schedule(0); }, 100);
-            if (document.head) {
-                new MutationObserver(muts => {
-                    for (const m of muts) {
-                        for (const n of m.addedNodes) {
-                            if (n.nodeName === "STYLE" || isStyleLink(n)) { schedule(150); return; }
-                        }
-                    }
-                }).observe(document.head, { childList: true });
+        let obsHeadOnly = !!(document.head && document.body);
+        const obs = new MutationObserver(muts => {
+            const unlockedBody = !obsHeadOnly && document.head && document.body;
+            if (unlockedBody) {
+                obs.disconnect();
+                obs.observe(document.head, { childList: true });
+                obsHeadOnly = true;
             }
+            for (const m of muts) {
+                for (const n of m.addedNodes) {
+                    if (n.nodeName === "STYLE" || isStyleLink(n)) {
+                        if (document.body) schedule(document.readyState === "loading" ? 0 : 150);
+                        return;
+                    }
+                }
+            }
+            if (unlockedBody && document.styleSheets && document.styleSheets.length) {
+                schedule(document.readyState === "loading" ? 0 : 150);
+            }
+        });
+        const obsRoot = obsHeadOnly ? document.head : (document.documentElement || document);
+        if (obsRoot) obs.observe(obsRoot, { childList: true, subtree: !obsHeadOnly });
+
+        const onReady = () => {
+            if (!obsHeadOnly && document.head) {
+                obs.disconnect();
+                obs.observe(document.head, { childList: true });
+                obsHeadOnly = true;
+            }
+            schedule(0);
         };
 
-        if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true });
-        else start();
+        if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", onReady, { once: true });
 
         document.addEventListener("animationstart", onEditorSeen, true);
         document.addEventListener("focusin", e => {
             if (cfg && cfg.settings.mono.textarea && e.target && e.target.nodeName === "TEXTAREA") syncTextareaMirrors(e.target);
         }, true);
-        document.addEventListener("load", e => { if (isStyleLink(e.target)) schedule(16); }, true);
+        document.addEventListener("load", e => {
+            if (isStyleLink(e.target) && document.body) schedule(document.readyState === "loading" ? 0 : 16);
+        }, true);
         if (document.fonts) document.fonts.addEventListener("loadingdone", () => { if (st) { st.fontsDirty = true; schedule(50); } });
-        window.addEventListener("load", () => { schedule(50); setTimeout(() => schedule(0), 500); }, { once: true });
+        window.addEventListener("load", () => schedule(50), { once: true });
     }
 
     function editorSelector(editors, textareaMono) {
@@ -1094,7 +1157,7 @@
         attach();
     }
 
-    function configure(settings, bf, hints) {
+    function configure(settings, bf, hints, siteFonts) {
         clearJsFaces();
         if (st && st.timer) clearTimeout(st.timer);
         st = freshState();
@@ -1104,27 +1167,62 @@
         if (!settings.mono.textarea) clearTextareaMirrors();
 
         const { fonts, monoSize, monoScale } = F.resolveFonts(settings, bf);
+        const matchers = F.buildMatchers(settings);
         const chosenLower = new Set(CATS.map(c => norm(fonts[c].name)));
-        const hostHints = hints && Object.hasOwn(hints, location.hostname) ? hints[location.hostname] : null;
+        const host = location.hostname;
+        const altHost = host && host.includes(".") && !/^\d[\d.]+$/.test(host) ? (host.startsWith("www.") ? host.slice(4) : `www.${host}`) : "";
+        const hostHints = hints ? [
+            ...(Object.hasOwn(hints, host) && Array.isArray(hints[host]) ? hints[host] : []),
+            ...(altHost && Object.hasOwn(hints, altHost) && Array.isArray(hints[altHost]) ? hints[altHost] : [])
+        ] : null;
         const hintNames = F.cleanNameList(hostHints).filter(n => !chosenLower.has(norm(n)) && !page.lateNames.has(norm(n)));
+        const baseKeys = new Set(hintNames.map(norm));
+
+        const siteFaces = [], cachedCats = new Map();
+        const rawCached = siteFonts ? [
+            ...(Object.hasOwn(siteFonts, host) ? F.cleanSiteFaces(siteFonts[host]) : []),
+            ...(altHost && Object.hasOwn(siteFonts, altHost) ? F.cleanSiteFaces(siteFonts[altHost]) : [])
+        ] : [];
+        for (const item of rawCached) {
+            const name = item[0], lower = norm(name);
+            if (chosenLower.has(lower) || page.lateNames.has(lower)) continue;
+            const currentClass = F.classifyName(lower, matchers);
+            if (currentClass === "icon") continue;
+            const cat = isCat(currentClass) ? currentClass : item[1];
+            const key = item.length >= 5 ? `${lower}|${item[2]}|${item[3]}|${item[4]}` : lower;
+            if (baseKeys.has(key)) continue;
+            baseKeys.add(key);
+            cachedCats.set(lower, cat);
+            if (item.length >= 5) {
+                const desc = { name, lower, cat, weight: item[2], style: item[3], stretch: item[4] };
+                const variants = F.fontFaceVariants(cat, fonts[cat].name, monoScale, desc);
+                if (variants) {
+                    for (let i = 0; i < variants.length; i++) {
+                        const vKey = `${lower}|${variants[i].weight}|${variants[i].style}|${variants[i].stretch}`;
+                        baseKeys.add(vKey);
+                        st.faceKeys.add(vKey);
+                    }
+                }
+                siteFaces.push(desc);
+            }
+            else siteFaces.push({ name, lower, cat });
+        }
 
         cfg = {
-            settings, fonts, monoSize, monoScale, chosenLower, hintNames,
-            matchers: F.buildMatchers(settings),
+            settings, fonts, monoSize, monoScale, chosenLower, hintNames, siteFaces, cachedCats, baseKeys, matchers,
             protectSel: editorSelector(settings.editors, settings.mono.textarea),
             editorRootSel: [...F.EDITOR_ROOTS, ...settings.editors.selectors.filter(F.validSelector)].join(","),
-            editorsOffSite: matchesHosts(settings.editors.offSites),
-            preFaces: new Set(hintNames.map(norm))
+            editorsOffSite: matchesHosts(settings.editors.offSites)
         };
 
         const applyBase = () => { baseSink.set(buildBaseCss()); attach(); };
-        if (hintNames.length) trackOwnFaces(applyBase);
+        if (hintNames.length || siteFaces.length) trackOwnFaces(applyBase);
         else applyBase();
         listen();
-        if (document.readyState !== "loading") schedule(0);
+        if (document.readyState !== "loading" || (document.body && document.styleSheets && document.styleSheets.length)) schedule(0);
     }
 
-    const load = () => F.storage.load().then(({ settings, bf, hints }) => configure(settings, bf, hints)).catch(() => {});
+    const load = () => F.storage.load().then(({ settings, bf, hints, siteFonts }) => configure(settings, bf, hints, siteFonts)).catch(() => {});
 
     function describe(el) {
         const classes = (typeof el.className === "string" ? el.className : "").trim().split(/\s+/).filter(Boolean).slice(0, 2);

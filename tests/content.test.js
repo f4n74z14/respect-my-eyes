@@ -30,7 +30,7 @@ const PAGE_CSS = `
   @page { font-family: Arial; }
 `;
 
-function setup({ settings, bf, hints, fonts = [], editor = false, host = "https://site.test/", beforeEval }) {
+function setup({ settings, bf, hints, siteFonts, fonts = [], editor = false, host = "https://site.test/", beforeEval }) {
   const dom = new JSDOM(`<!doctype html><html><head><style id="s">${PAGE_CSS}</style></head><body>
       <h1>t</h1><div id="inl" style="font-family: Quuxface, serif">q</div><i class="fa"></i><code class="hl">x</code><p class="brandy">b</p><p class="plain">p</p><p class="wh">w</p><p class="wide">w</p></body></html>`,
     { url: host, runScripts: "outside-only", pretendToBeVisual: true });
@@ -98,7 +98,7 @@ function setup({ settings, bf, hints, fonts = [], editor = false, host = "https:
   w.chrome = {
     runtime: { lastError: null, onMessage: { addListener: fn => (w.__onMessage = fn) }, sendMessage: (m, cb) => { w.__sent.push(m); cb && cb(); } },
     storage: {
-      local: { get: () => Promise.resolve({ rmeSettings: store.settings, rmeBrowserFonts: store.browserFonts, rmeHints: hints }) },
+      local: { get: () => Promise.resolve({ rmeSettings: store.settings, rmeBrowserFonts: store.browserFonts, rmeHints: hints, rmeSiteFonts: siteFonts }) },
       onChanged: { addListener: fn => listeners.push(fn) }
     }
   };
@@ -668,6 +668,52 @@ const BF = { available: true, standard: "Times New Roman", serif: "Georgia", san
   assert.strictEqual(styleMapChecked, true, "rule.styleMap.has('font-family') replaces cssText serialization");
   assert.ok(csmCalls > 0 && omEnv.sheets()[1].includes('font-family:"TypedOMFace"'), "computedStyleMap resolves pending var font stacks");
   assert.ok(!omEnv.sheets()[1].includes("SvgHiddenFace"), "SVG subtrees are skipped cleanly");
+
+  // --- 18. Visit-2+ site font pre-declaration in baseSink, non-duplication in siteSink, and icon safeguard ---
+  const v2Env = setup({
+    settings: { manualFonts: [{ name: "OldIcon", category: "ignore" }] },
+    bf: BF,
+    hints: { "www.site.test": ["Editor Only Mono"] },
+    siteFonts: {
+      "www.site.test": [
+        ["Whitney", "sans"],
+        ["Termoli", "serif", "1 1000", "normal", "normal"],
+        ["OldIcon", "sans"]
+      ]
+    }
+  });
+  await wait(400);
+  const [v2Base, v2Site] = v2Env.sheets();
+  assert.ok(v2Base.includes('@font-face{font-family:"Whitney"') && v2Base.includes('local("Verdana")'), "cached site sans font (including www/apex sibling) declared in baseSink at document_start");
+  assert.ok(v2Base.includes('@font-face{font-family:"Termoli";font-weight:1 1000;font-style:normal;src:local("Georgia")'), "cached variable font range pre-declared in baseSink");
+  assert.ok(v2Base.includes('@font-face{font-family:"Editor Only Mono"') && v2Base.includes('local("Consolas")'), "www/apex sibling editor hint pre-declared in baseSink on first entry");
+  assert.ok(!v2Site.includes('@font-face{font-family:"Whitney"'), "siteSink skips duplicating faces already declared in baseSink");
+  assert.ok(!v2Base.includes("OldIcon"), "stale cached font now marked Icon/Ignore is excluded from baseSink");
+  const cacheMsgs = v2Env.w.__sent.filter(m => m.type === "rme:cacheFonts").flatMap(m => m.entries.map(e => e[0]));
+  assert.ok(cacheMsgs.includes("Open Sans"), "Visit 1/uncached webfonts are flushed to rme:cacheFonts");
+  assert.ok(!cacheMsgs.includes("Segoe UI") && !cacheMsgs.includes("Times New Roman"), "fallback-only CSS stack names without @font-face are not cached into rmeSiteFonts");
+
+  // Visit 1 pre-DOMContentLoaded interception: once body appears while readyState is loading, <head> CSS scans before DOMContentLoaded
+  let dclReady = "loading";
+  const v1EarlyEnv = setup({
+    settings: undefined,
+    bf: BF,
+    beforeEval: w => {
+      Object.defineProperty(w.document, "readyState", { get: () => dclReady, configurable: true });
+      const origBody = w.document.body;
+      let curBody = null;
+      Object.defineProperty(w.document, "body", { get: () => curBody, configurable: true });
+      setTimeout(() => {
+        curBody = origBody;
+        const tmp = w.document.createElement("div");
+        w.document.documentElement.appendChild(tmp);
+        tmp.remove();
+      }, 25);
+    }
+  });
+  await wait(120);
+  assert.ok(v1EarlyEnv.sheets()[1].includes('@font-face{font-family:"Open Sans"'), "Visit 1 scans <head> CSS before DOMContentLoaded once body opens");
+  dclReady = "complete";
 
   console.log("content.test.js: all checks passed");
 })().catch(e => { console.error(e); process.exit(1); });
