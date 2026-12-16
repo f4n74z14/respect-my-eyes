@@ -4,7 +4,12 @@ const fs = require("fs"), path = require("path"), vm = require("vm");
 
 const store = { settings: { enabled: false, excludedSites: ["a.com"] }, browserFonts: { available: true, serif: "Old" } };
 let installed, onMessage;
-const badges = new Map(), titles = new Map(), reloads = [];
+const badges = new Map(), titles = new Map(), reloads = [], injectedScripts = [];
+const mockOpenTabs = [
+  { id: 101, url: "https://example.com/app" },
+  { id: 102, url: "chrome://extensions/" },
+  { id: 103, url: "https://chromewebstore.google.com/detail/foo" }
+];
 const ctx = {
   console, setTimeout, clearTimeout, URL,
   importScripts: () => {},
@@ -20,9 +25,16 @@ const ctx = {
       setTitle: ({ tabId, title }) => titles.set(tabId, title)
     },
     tabs: {
+      query: async () => mockOpenTabs,
       reload: async tabId => reloads.push(tabId),
       onRemoved: { addListener() {} },
       onUpdated: { addListener() {} }
+    },
+    scripting: {
+      executeScript: async opts => {
+        injectedScripts.push(opts);
+        return [{ result: { remeasured: 1, unmeasured: 0 } }];
+      }
     },
     runtime: { onInstalled: { addListener: fn => (installed = fn) }, onStartup: { addListener() {} }, onMessage: { addListener: fn => (onMessage = fn) } },
     fontSettings: { getFont: async ({ genericFamily }) => ({ fontId: genericFamily + "-font" }), getDefaultFixedFontSize: async () => ({ pixelSize: 14 }), getDefaultFontSize: async () => ({ pixelSize: 16 }) }
@@ -105,6 +117,42 @@ vm.runInContext(fs.readFileSync(path.join(__dirname, "../dist/background.js"), "
   assert.strictEqual(floodHosts.length, 8, "per-tab host quota caps hint pollution from one tab");
   assert.ok("site.test" in store.rmeHints, "legitimate cached hints were not evicted");
 
+  // 5. Silent site font cache stores faces without setting badge, tabState, or triggering autoReload
+  await new Promise(r => setTimeout(r, 150));
+  const reloadsBeforeCache = reloads.length;
+  await new Promise(r => onMessage({ type: "rme:cacheFonts", host: "cache.test", entries: [["Inter", "sans"], ["Termoli", "serif", "1 1000", "normal", "normal"]] }, { tab: { id: 14 }, origin: "https://cache.test" }, r));
+  await new Promise(r => setTimeout(r, 150));
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(store.rmeSiteFonts["cache.test"])), [["Inter", "sans"], ["Termoli", "serif", "1 1000", "normal", "normal"]]);
+  assert.strictEqual(badges.get(14), undefined, "rme:cacheFonts does not set reload badge");
+  assert.strictEqual(reloads.length, reloadsBeforeCache, "rme:cacheFonts does not trigger autoReload");
+  assert.ok(!reloads.includes(14), "tab 14 is never reloaded by rme:cacheFonts");
+  onMessage({ type: "rme:tabState", tabId: 14 }, {}, res => (tabState = res));
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(tabState)), { learned: [], hosts: [] }, "rme:cacheFonts stays separate from editor tabState");
+  assert.strictEqual(onMessage({ type: "rme:cacheFonts", host: "victim.test", entries: [["X", "sans"]] }, { tab: { id: 14 }, origin: "https://evil.test" }, () => {}), undefined, "cross-origin rme:cacheFonts rejected");
+
+  // 6. onInstalled injects already-open HTTP(S) tabs while skipping browser pages and Web Store
+  assert.strictEqual(injectedScripts.filter(s => s.files && s.target.tabId === 101).length, 1, "injects pre-existing web tab on install");
+  assert.ok(!injectedScripts.some(s => s.target.tabId === 102 || s.target.tabId === 103), "skips chrome:// and Chrome Web Store tabs");
+
+  // 7. silent: true rme:learn caches hint without setting badge, tabState, or autoReload
+  const reloadsBeforeSilent = reloads.length;
+  await new Promise(r => onMessage({ type: "rme:learn", host: "silent.test", names: ["Silent Live Mono"], silent: true }, { tab: { id: 15 }, origin: "https://silent.test" }, r));
+  await new Promise(r => setTimeout(r, 150));
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(store.rmeHints["silent.test"])), ["Silent Live Mono"], "silent learn stores site hint");
+  assert.strictEqual(badges.get(15), undefined, "silent learn sets no toolbar badge");
+  assert.strictEqual(reloads.length, reloadsBeforeSilent, "silent learn never triggers autoReload");
+  onMessage({ type: "rme:tabState", tabId: 15 }, {}, res => (tabState = res));
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(tabState.learned)), [], "silent learn adds no pending-reload learned entries");
+
+  // 8. rme:remeasureEditors calls chrome.scripting.executeScript in MAIN world & returns probe/remeasure counts
+  let remRes = null;
+  await new Promise(r => onMessage({ type: "rme:remeasureEditors", probeOnly: false }, { tab: { id: 16 }, frameId: 3 }, res => { remRes = res; r(); }));
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(remRes)), { remeasured: 1, unmeasured: 0 }, "returns MAIN-world remeasure result");
+  const lastExec = injectedScripts[injectedScripts.length - 1];
+  assert.strictEqual(lastExec.world, "MAIN", "runs remeasureEditorsInFrame in MAIN world");
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(lastExec.target)), { tabId: 16, frameIds: [3] }, "targets sender frame");
+  assert.strictEqual(typeof lastExec.func, "function", "passes self-contained remeasure func");
+
   finished = true;
-  console.log("background.test.js: migration + refresh + site hints + badge/autoReload + security ok");
+  console.log("background.test.js: migration + refresh + site hints + badge/autoReload + scripting + security ok");
 })().catch(e => { console.error(e); process.exit(1); });

@@ -53,16 +53,16 @@ Needs a Chromium-based browser, version 118 or newer. Browsers that do not expos
 Open the popup on that page. If the font is listed under *Needs your input*, add it as Sans, Serif or Mono. Fonts with no generic fallback (`font-family: BrandFace;` with no `sans-serif` after it) are the usual cause.
 
 **Icons turned into letters or boxes.**
-Open the popup, find the icon font, choose **Icon**, and reload the page. For a recurring pattern, add a word from its name under *Icon font keywords*. If one widget still looks wrong, add its container (for example `.mce-container`) under *Protected areas*: our style rules never apply inside it. In DevTools, right-click the element, Copy, Copy selector.
+Open the popup, find the icon font, and choose **Icon**—the original icon glyphs are restored live. For a recurring pattern, add a word from its name under *Icon font keywords*. If one widget still looks wrong, add its container (for example `.mce-container`) under *Protected areas*: our style rules never apply inside it. In DevTools, right-click the element, Copy, Copy selector.
 
 **The cursor is in the wrong place in an editor or text box.**
-- Switch editor protection off and on again for the site in the popup, or reload the page.
+- Switch editor protection off and on again for the site in the popup (CodeMirror, Ace, and Monaco re-measure live; other engines may need one reload).
 - Set *Monospace > Scaling* to *None* if the editor should keep exactly the size the site configured.
 - Keep *Monospace > Text boxes* off (the default): many sites mirror their text boxes.
 - An editor that is not detected can be added under *Protected areas* with a CSS selector of its root element.
 
 **An editor still shows the site's font the first time.**
-The editor had already measured its font, so it is left alone and remembered for that site. Reload the page and it uses your font from the first paint.
+On CodeMirror 5/6, Ace, and global/AMD Monaco, the extension re-measures the editor live with zero reload. On engines that freeze font metrics on startup (`xterm.js`, closure-bundled Monaco, or strict CSP frames), it remembers the font for that site and applies it from the first paint on reload (or automatically if *Auto-reload for new editors* is enabled).
 
 **The page looks wrong.**
 Turn the extension off for that site with the popup's site switch, or add the site under *Excluded sites*.
@@ -71,10 +71,10 @@ Turn the extension off for that site with the popup's site switch, or add the si
 Your browser may not expose them to extensions. Press *Re-read* under *Settings > Fonts*, or choose *Custom* and type the font name.
 
 **Nothing happens on a page.**
-Extensions cannot run on browser pages or web stores. A tab that was already open when the extension was installed needs a reload.
+Extensions cannot run on browser pages or web stores. Pre-existing tabs are injected automatically on install or when opening the popup (pages in restricted contexts may still need a reload).
 
 **A change did not apply.**
-Most changes apply instantly. Bringing back an icon font or re-enabling a site may need a reload.
+Changes apply live—including disabling the extension, pausing a site, restoring an icon font, and re-measuring supported editors. Only deferred Visit-1 editors (`xterm.js`, closure-bundled Monaco, or strict CSP frames) require a reload.
 
 ## Limitations
 

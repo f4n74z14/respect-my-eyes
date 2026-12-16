@@ -18,7 +18,7 @@
 
 <main>
     <h1>Settings</h1>
-    <p class="muted intro">Saved automatically and applied to open tabs. Reload pages that don't update.</p>
+    <p class="muted intro">Saved automatically and applied live to open tabs.</p>
 
     <section id="general">
         <h2>General</h2>
@@ -80,11 +80,11 @@
         <h2>Protected areas</h2>
         <div class="card">
             <div class="setting">
-                <div class="text"><div class="title">Code editors</div><div class="hint">Auto-detected. Keeps size and alignment untouched, and remembers late fonts for the next load.</div></div>
+                <div class="text"><div class="title">Code editors</div><div class="hint">Auto-detected. Keeps cursor alignment intact—remeasures CodeMirror, Ace, and Monaco live, and remembers deferred engines for the next load.</div></div>
                 <label class="switch"><input type="checkbox" id="edProtect" aria-label="Protect code editors"><span></span></label>
             </div>
             <div class="setting">
-                <div class="text"><div class="title">Auto-reload for new editors</div><div class="hint">Reloads the tab once on first visit when a new editor font is found.</div></div>
+                <div class="text"><div class="title">Auto-reload for new editors</div><div class="hint">Reloads the tab once on first visit when an editor font cannot be re-measured live.</div></div>
                 <label class="switch"><input type="checkbox" id="edAutoReload" aria-label="Auto-reload for new editors"><span></span></label>
             </div>
             <div class="setting stack">

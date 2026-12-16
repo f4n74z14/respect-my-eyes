@@ -9,7 +9,7 @@ const BF = { available: true, standard: "Times New Roman", serif: "Georgia", san
 
 let sharedStore = { rmeBrowserFonts: BF };
 const openWindows = [];
-async function page(file, { report, tabState, url = "https://site.test/", bf = BF } = {}) {
+async function page(file, { report, tabState, url = "https://site.test/", bf = BF, scripting } = {}) {
   const read = f => fs.readFileSync(path.join(dist, f), "utf8");
   const html = read(file);
   const w = new JSDOM(html.replace(/<script src="[^"]+"><\/script>/g, ""), { runScripts: "outside-only", url: "chrome-extension://x/" + file }).window;
@@ -52,7 +52,8 @@ async function page(file, { report, tabState, url = "https://site.test/", bf = B
       sendMessage: async (_id, m) => typeof report === "function" ? report(m) : report,
       create: o => created.push(o.url),
       reload: async id => { await wait(20); events.push("reload:" + id); }
-    }
+    },
+    ...(scripting ? { scripting } : {})
   };
   // load the scripts in the order the page lists them, like the browser does
   for (const [, src] of html.matchAll(/<script src="([^"]+)"><\/script>/g)) w.eval(read(src));
@@ -265,9 +266,10 @@ const fonts = s => JSON.parse(JSON.stringify(s.rmeSettings.manualFonts));
   assert.strictEqual(p.$("note").hidden, false);
   assert.ok(p.$("site").hidden && p.$("banner").hidden, "no site switch on browser pages");
 
-  // manifest grants activeTab so tabs.query exposes tab.url when the popup opens on an already-open tab
+  // manifest grants activeTab + scripting + <all_urls> host_permissions for live tab & MAIN-world editor remeasurement
   const manifest = JSON.parse(fs.readFileSync(path.join(dist, "manifest.json"), "utf8"));
-  assert.ok(Array.isArray(manifest.permissions) && manifest.permissions.includes("activeTab"), "manifest includes activeTab for already-open tab URL detection");
+  assert.ok(Array.isArray(manifest.permissions) && manifest.permissions.includes("activeTab") && manifest.permissions.includes("scripting"), "manifest includes activeTab and scripting");
+  assert.ok(Array.isArray(manifest.host_permissions) && manifest.host_permissions.includes("<all_urls>"), "manifest includes <all_urls> host_permissions");
 
   // a normal page that was open before the extension started/enabled: say so and offer a reload
   p = await page("popup.html", { report: undefined });
@@ -401,6 +403,70 @@ const fonts = s => JSON.parse(JSON.stringify(s.rmeSettings.manualFonts));
   const callsAtHide = reportCalls;
   await wait(1350);
   assert.strictEqual(reportCalls, callsAtHide, "polling stops after pagehide");
+
+  // --- Zero-reload UX: disabling, excluding, icon marking, live-remeasurable editors, and pre-existing tab auto-injection ---
+  sharedStore.rmeSettings = { version: 4 };
+  const liveNoReloadRep = {
+    host: "clean.test", active: true, reason: "", protect: true, siteOff: false, canLiveRemeasure: true,
+    deferred: [], editors: [{ sample: "div.cm-editor", count: 1 }],
+    unknown: [{ name: "Weird Icons", count: 5 }]
+  };
+  const noReloadP = await page("popup.html", { report: liveNoReloadRep });
+  assert.strictEqual(noReloadP.$("banner").hidden, true, "no banner initially when nothing deferred");
+  // Mark unknown font as Icon -> no reload banner needed
+  const iconCard = noReloadP.$("unknown").children[0];
+  iconCard.querySelector(".seg").children[3].click();
+  iconCard.querySelector("button.primary").click(); await wait(50);
+  assert.strictEqual(noReloadP.$("banner").hidden, true, "marking font as Icon restores live without reload prompt");
+  // Toggle edSwitch on a live-remeasurable editor -> no reload banner needed
+  noReloadP.$("edSwitch").checked = false; noReloadP.ev("change", noReloadP.$("edSwitch")); await wait(50);
+  assert.strictEqual(noReloadP.$("banner").hidden, true, "edSwitch on live-remeasurable editor shows no reload prompt");
+  // Toggle siteOn & enabled -> no reload banner needed
+  noReloadP.$("siteOn").checked = false; noReloadP.ev("change", noReloadP.$("siteOn")); await wait(50);
+  assert.strictEqual(noReloadP.$("banner").hidden, true, "pausing site shows no reload prompt");
+  noReloadP.$("enabled").checked = false; noReloadP.ev("change", noReloadP.$("enabled")); await wait(50);
+  assert.strictEqual(noReloadP.$("banner").hidden, true, "disabling globally shows no reload prompt");
+  noReloadP.$("enabled").checked = true; noReloadP.ev("change", noReloadP.$("enabled")); await wait(50);
+  assert.strictEqual(noReloadP.$("banner").hidden, true, "re-enabling globally shows no reload prompt");
+
+  // Unmeasurable editor (canLiveRemeasure: false) still shows reload banner when toggling edSwitch
+  sharedStore.rmeSettings = { version: 4 };
+  const unmP = await page("popup.html", {
+    report: { host: "xterm.test", active: true, reason: "", protect: true, siteOff: false, canLiveRemeasure: false, deferred: [], editors: [{ sample: "div.xterm", count: 1 }], unknown: [] }
+  });
+  unmP.$("edSwitch").checked = false; unmP.ev("change", unmP.$("edSwitch")); await wait(50);
+  assert.strictEqual(unmP.$("banner").hidden, false, "unmeasurable editor keeps reload prompt on protection toggle");
+
+  // Already-open web tab without content script gets auto-injected on popup open and recovers without reload
+  let injectedReady = false;
+  let injectedOpts = null;
+  const injP = await page("popup.html", {
+    url: "https://preexisting.test/page",
+    report: () => injectedReady ? { host: "preexisting.test", active: true, reason: "", protect: true, siteOff: false, deferred: [], unknown: [], editors: [] } : null,
+    scripting: {
+      executeScript: async opts => { injectedOpts = opts; injectedReady = true; return []; }
+    }
+  });
+  await wait(120);
+  assert.ok(injectedOpts && Array.isArray(injectedOpts.files) && injectedOpts.files.includes("content.js"), "popup auto-injects common.js and content.js into un-scripted web tab");
+  assert.strictEqual(injP.$("note").hidden, true, "auto-injected tab hides not-running note");
+  assert.strictEqual(injP.$("banner").hidden, true, "auto-injected tab shows no reload banner");
+  assert.strictEqual(injP.$("host").textContent, "preexisting.test", "auto-injected tab renders live site controls");
+
+  // Deferred editor banner clears automatically when live polling reports that deferred fonts promoted/cleared
+  let latePending = true;
+  const clearBannerP = await page("popup.html", {
+    report: () => ({
+      host: "clear-banner.test", active: true, reason: "", protect: true, siteOff: false, canLiveRemeasure: true,
+      deferred: latePending ? ["Pending Mono"] : [],
+      editors: [{ sample: "div.cm-editor", count: 1 }],
+      unknown: []
+    })
+  });
+  assert.strictEqual(clearBannerP.$("banner").hidden, false, "initially shows deferred-editor reload banner");
+  latePending = false;
+  await wait(1350);
+  assert.strictEqual(clearBannerP.$("banner").hidden, true, "clears stale deferred reload banner once live report settles");
 
   console.log("ui.test.js: all checks passed");
 } finally {

@@ -6,7 +6,7 @@
     "use strict";
 
     // chrome.storage.local keys (v1 used unprefixed keys, background.js migrates them)
-    const KEYS = { settings: "rmeSettings", fonts: "rmeBrowserFonts", hints: "rmeHints", legacy: ["settings", "browserFonts"] };
+    const KEYS = { settings: "rmeSettings", fonts: "rmeBrowserFonts", hints: "rmeHints", siteFonts: "rmeSiteFonts", legacy: ["settings", "browserFonts"] };
 
     const CATS = ["sans", "serif", "mono"];
     const MANUAL_CATS = ["sans", "serif", "mono", "ignore"];
@@ -124,18 +124,25 @@
 
         const extras = (settings.iconPatterns || []).filter(Boolean).map(p => escapeRe(String(p).toLowerCase()));
         const icon = extras.length ? listRe([...ICON_SRC, ...extras]) : DEFAULT_ICON_RE;
-        return { icon, manual };
+        return { icon, manual, cache: new Map() };
     }
 
     // @return "icon" | "sans" | "serif" | "mono" | null
     function classifyName(lower, m) {
+        const cache = m.cache;
+        if (cache) {
+            const cached = cache.get(lower);
+            if (cached !== undefined) return cached;
+        }
         const man = m.manual.get(lower);
-        if (man) return man === "ignore" ? "icon" : man;
-        if (m.icon.test(lower)) return "icon";
-        if (MONO_RE.test(lower)) return "mono";
-        if (SANS_RE.test(lower)) return "sans";
-        if (SERIF_RE.test(lower)) return "serif";
-        return null;
+        let cat = null;
+        if (man) cat = man === "ignore" ? "icon" : man;
+        else if (m.icon.test(lower)) cat = "icon";
+        else if (MONO_RE.test(lower)) cat = "mono";
+        else if (SANS_RE.test(lower)) cat = "sans";
+        else if (SERIF_RE.test(lower)) cat = "serif";
+        if (cache && cache.size < 8192) cache.set(lower, cat);
+        return cat;
     }
 
     const IMP_SUFFIX = /\s*!important$/i;
@@ -548,6 +555,8 @@
     // -----------------------------------------------------------------------------------------------------------------
 
     const HINT_LIMITS = { hosts: 300, names: 12 };
+    const SITE_CACHE_LIMITS = { hosts: 200, names: 32 };
+    const VALID_DESC_CHARS = /^[\d.\s]+$|^(normal|bold)$/;
 
     function addHints(hints, host, names) {
         host = cleanHostList([host])[0];
@@ -567,11 +576,62 @@
         return next;
     }
 
+    function cleanSiteFaces(list) {
+        const seen = new Set(), out = [];
+        for (const item of Array.isArray(list) ? list : []) {
+            if (!Array.isArray(item)) continue;
+            const name = cleanFontName(item[0]);
+            const cat = item[1];
+            if (!name || !CATS.includes(cat)) continue;
+            const lower = norm(name);
+            if (!lower || isReservedFamily(lower)) continue;
+
+            if (item.length >= 5) {
+                const w = String(item[2] || "").slice(0, 40), s = String(item[3] || "").slice(0, 40), st = String(item[4] || "normal").slice(0, 40);
+                if (!VALID_DESC_CHARS.test(w) || !/^[a-z0-9 .\-]+$/i.test(s) || !/^[a-z0-9 .%\-]+$/i.test(st)) continue;
+                const key = `${lower}|${w}|${s}|${st}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                out.push([name, cat, w, s, st]);
+            }
+            else {
+                if (seen.has(lower)) continue;
+                seen.add(lower);
+                out.push([name, cat]);
+            }
+            if (out.length >= SITE_CACHE_LIMITS.names) break;
+        }
+        return out;
+    }
+
+    function addSiteFaces(cache, host, entries) {
+        host = cleanHostList([host])[0];
+        if (!host) return null;
+
+        const safeCache = cache && typeof cache === "object" ? cache : null;
+        const current = safeCache && Object.hasOwn(safeCache, host) ? cleanSiteFaces(safeCache[host]) : [];
+        const merged = cleanSiteFaces([...current, ...(Array.isArray(entries) ? entries : [])]);
+        if (merged.length === current.length) return null;
+
+        const next = { ...safeCache };
+        delete next[host];
+        next[host] = merged;
+
+        const keys = Object.keys(next);
+        for (let i = 0; i < keys.length - SITE_CACHE_LIMITS.hosts; i++) delete next[keys[i]];
+        return next;
+    }
+
     let saveChain = null;
     const storage = {
         async load() {
-            const data = await chrome.storage.local.get([KEYS.settings, KEYS.fonts, KEYS.hints]);
-            return { settings: normalizeSettings(data[KEYS.settings]), bf: data[KEYS.fonts] || null, hints: data[KEYS.hints] || {} };
+            const data = await chrome.storage.local.get([KEYS.settings, KEYS.fonts, KEYS.hints, KEYS.siteFonts]);
+            return {
+                settings: normalizeSettings(data[KEYS.settings]),
+                bf: data[KEYS.fonts] || null,
+                hints: data[KEYS.hints] || {},
+                siteFonts: data[KEYS.siteFonts] || {}
+            };
         },
         save(settings) {
             const snapshot = normalizeSettings(settings);
@@ -591,7 +651,8 @@
     root.RME = {
         KEYS, CATS, MANUAL_CATS, CAT_LABEL, DEFAULT_SETTINGS, EDITOR_PROXY, EDITOR_ROOTS,
         normalizeSettings, resolveFonts, storage, isExcluded,
-        addHints, HINT_LIMITS, cleanFontName, cleanHostList, cleanSelectors, cleanNameList, cleanManual, parseFontLines,
+        addHints, HINT_LIMITS, cleanSiteFaces, addSiteFaces, SITE_CACHE_LIMITS,
+        cleanFontName, cleanHostList, cleanSelectors, cleanNameList, cleanManual, parseFontLines,
         norm, cssQuote, isReservedFamily, buildMatchers, classifyName, splitFamilies, analyzeStack, looksLikeFontStack,
         editorBoundary, splitSelectorList, dropSweeps, validSelector, familyValue,
         fontFaceCss, fontFaceExtraCss, fontFaceVariants, faceRule, jsFontFaceSpecs, isStandardFace, isStdDesc, monoRule, monoDefaultsCss

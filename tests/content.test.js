@@ -715,5 +715,139 @@ const BF = { available: true, standard: "Times New Roman", serif: "Georgia", san
   assert.ok(v1EarlyEnv.sheets()[1].includes('@font-face{font-family:"Open Sans"'), "Visit 1 scans <head> CSS before DOMContentLoaded once body opens");
   dclReady = "complete";
 
+  // --- 19. Pending stylesheet gating (empty-href placeholders ignored), body <style> observation, and SPA nav resample ---
+  let pendingReady = "loading";
+  const pendLinkEnv = setup({
+    settings: undefined,
+    bf: BF,
+    beforeEval: w => {
+      Object.defineProperty(w.document, "readyState", { get: () => pendingReady, configurable: true });
+      // Simulate real external stylesheet still downloading (sheet === null, non-empty href)
+      const extLink = w.document.createElement("link");
+      extLink.rel = "stylesheet";
+      extLink.setAttribute("href", "https://cdn.site.test/app.css");
+      w.document.head.appendChild(extLink);
+      // Simulate unstyled body returning browser default serif while external CSS is pending
+      const origGcs = w.getComputedStyle.bind(w);
+      w.getComputedStyle = el => el === w.document.body && pendingReady === "loading"
+        ? { fontFamily: '"Times New Roman"' }
+        : origGcs(el);
+    }
+  });
+  await wait(120);
+  assert.ok(!pendLinkEnv.sheets()[1].includes("html,body{font-family:\"Georgia\""), "bodyCat does not lock to serif while external <link> stylesheet is pending");
+
+  // External link finishes loading; add an empty-href placeholder link like GitHub uses; body now has sans stack
+  const extLink = pendLinkEnv.w.document.querySelector('link[href="https://cdn.site.test/app.css"]');
+  Object.defineProperty(extLink, "sheet", { value: { cssRules: [] }, configurable: true });
+  const emptyLink = pendLinkEnv.w.document.createElement("link");
+  emptyLink.rel = "stylesheet";
+  pendLinkEnv.w.document.head.appendChild(emptyLink);
+  pendingReady = "interactive";
+  extLink.dispatchEvent(new pendLinkEnv.w.Event("load", { bubbles: false }));
+  await wait(120);
+  pendingReady = "complete";
+  assert.ok(pendLinkEnv.sheets()[1].includes('html,body{font-family:"Verdana", sans-serif!important}'), "empty-href placeholder links do not block bodyCat lock once real stylesheets finish");
+
+  // Direct <style> added inside <body> is observed incrementally, and SPA navigatesuccess resamples newly rendered elements
+  const bodyStyle = pendLinkEnv.w.document.createElement("style");
+  bodyStyle.textContent = ".body-chunk { font-family: 'BodyChunkSans', sans-serif; }";
+  pendLinkEnv.w.document.body.appendChild(bodyStyle);
+  await wait(220);
+  assert.ok(pendLinkEnv.sheets()[1].includes('font-family:"BodyChunkSans"'), "direct <style> inserted into <body> is picked up");
+
+  // Simulate SPA navigation via Navigation API event (navigatesuccess) without any new <style> in <head>
+  let navCb = null;
+  const spaEnv = setup({
+    settings: undefined,
+    bf: BF,
+    beforeEval: w => {
+      w.navigation = { addEventListener: (ev, fn) => { if (ev === "navigatesuccess") navCb = fn; } };
+    }
+  });
+  await wait(300);
+  spaEnv.w.history.pushState({}, "", "/issues");
+  const spaNode = spaEnv.w.document.createElement("p");
+  spaNode.textContent = "SPA route content";
+  const origSpaGcs = spaEnv.w.getComputedStyle.bind(spaEnv.w);
+  spaEnv.w.getComputedStyle = el => el === spaNode ? { fontFamily: '"SpaRouteFont", sans-serif' } : origSpaGcs(el);
+  spaEnv.w.document.body.appendChild(spaNode);
+  assert.ok(typeof navCb === "function", "listens to Navigation API navigatesuccess for SPA routes");
+  navCb();
+  await wait(220);
+  assert.ok(spaEnv.sheets()[1].includes('font-family:"SpaRouteFont"'), "SPA route transition resamples new route DOM");
+
+  // --- 20. Reversible @font-face deletion restores original & icon fonts live without reload ---
+  const revEnv = setup({ settings: undefined, bf: BF });
+  await wait(350);
+  const revStyle = revEnv.w.document.getElementById("s");
+  const getFaceFamilies = () => Array.from(revStyle.sheet.cssRules).filter(r => r.type === 5).map(r => r.style.getPropertyValue("font-family"));
+  assert.ok(!getFaceFamilies().some(f => /Open Sans/.test(f)), "Open Sans page @font-face removed while active");
+  assert.ok(getFaceFamilies().some(f => /Brand Face/.test(f)), "unknown Brand Face @font-face kept initially");
+
+  // Classify Brand Face as serif -> overridden and deleted; then reclassify as ignore (Icon) -> restored live
+  revEnv.store.settings = { manualFonts: [{ name: "Brand Face", category: "serif" }] };
+  revEnv.listeners.forEach(fn => fn({ rmeSettings: {} }, "local"));
+  await wait(200);
+  assert.ok(!getFaceFamilies().some(f => /Brand Face/.test(f)), "manual serif classification removes page @font-face");
+  revEnv.store.settings = { manualFonts: [{ name: "Brand Face", category: "ignore" }] };
+  revEnv.listeners.forEach(fn => fn({ rmeSettings: {} }, "local"));
+  await wait(200);
+  assert.ok(getFaceFamilies().some(f => /Brand Face/.test(f)) && !revEnv.sheets()[1].includes('"Brand Face"'), "reclassifying to ignore (Icon) restores original @font-face live");
+
+  // Global disable & site exclude restore all deleted page @font-face rules cleanly, and re-enabling overrides again
+  revEnv.store.settings = { enabled: false };
+  revEnv.listeners.forEach(fn => fn({ rmeSettings: {} }, "local"));
+  await wait(200);
+  assert.ok(getFaceFamilies().some(f => /Open Sans/.test(f)), "disabling restores deleted page @font-face rules");
+  assert.deepStrictEqual(revEnv.sheets().map(x => x.trim()), ["", ""], "extension CSS cleared on disable");
+
+  revEnv.store.settings = { enabled: true };
+  revEnv.listeners.forEach(fn => fn({ rmeSettings: {} }, "local"));
+  await wait(200);
+  assert.ok(!getFaceFamilies().some(f => /Open Sans/.test(f)) && revEnv.sheets()[1].includes('font-family:"Open Sans"'), "re-enabling overrides and deletes page @font-face again");
+
+  revEnv.store.settings = { excludedSites: ["site.test"] };
+  revEnv.listeners.forEach(fn => fn({ rmeSettings: {} }, "local"));
+  await wait(200);
+  assert.ok(getFaceFamilies().some(f => /Open Sans/.test(f)), "excluding site restores deleted page @font-face rules");
+
+  // --- 21. Live-remeasurable editor promotes late mono font immediately, saves silent hint, and schedules remeasure ---
+  const liveEdEnv = setup({
+    settings: undefined,
+    bf: BF,
+    editor: true,
+    beforeEval: w => {
+      const origSend = w.chrome.runtime.sendMessage;
+      w.chrome.runtime.sendMessage = (m, cb) => {
+        w.__sent.push(m);
+        if (m && m.type === "rme:remeasureEditors") {
+          cb && cb({ remeasured: 1, unmeasured: 0 });
+          return;
+        }
+        if (m && m.type !== "rme:remeasureEditors" && cb) cb();
+      };
+      void origSend;
+    }
+  });
+  await wait(450);
+  assert.ok(liveEdEnv.sheets()[1].includes('@font-face{font-family:"Editor Only Mono"') && liveEdEnv.sheets()[1].includes('local("Consolas")'), "live-remeasurable editor applies replacement mono font immediately on Visit 1");
+  const liveLearns = liveEdEnv.w.__sent.filter(m => m.type === "rme:learn");
+  assert.strictEqual(liveLearns.length, 1, "learns editor font for Visit 2+");
+  assert.strictEqual(liveLearns[0].silent, true, "learns silently without triggering reload badge");
+  assert.ok(liveEdEnv.w.__sent.some(m => m.type === "rme:remeasureEditors" && m.probeOnly === false), "schedules MAIN-world remeasure pass after updating styles");
+  let liveEdRep; liveEdEnv.w.__onMessage({ type: "rme:report" }, {}, r => (liveEdRep = r));
+  assert.strictEqual(liveEdRep.deferred.length, 0, "no deferred editor fonts left over");
+  assert.strictEqual(liveEdRep.canLiveRemeasure, true, "reports live-remeasure capability");
+
+  // --- 22. Turning off editor protection (edSwitch) clears deferred fonts and applies immediately ---
+  const edOffEnv = setup({ settings: undefined, bf: BF, editor: true });
+  await wait(450);
+  assert.ok(!edOffEnv.sheets()[1].includes('"Editor Only Mono"'), "initially deferred when MAIN remeasure unavailable");
+  edOffEnv.store.settings = { version: 4, editors: { offSites: ["site.test"] } };
+  edOffEnv.listeners.forEach(fn => fn({ rmeSettings: {} }, "local"));
+  await wait(300);
+  assert.ok(edOffEnv.sheets()[1].includes('font-family:"Editor Only Mono"'), "turning editor protection off applies deferred font live without reload");
+
   console.log("content.test.js: all checks passed");
 })().catch(e => { console.error(e); process.exit(1); });

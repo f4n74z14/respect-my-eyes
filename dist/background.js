@@ -60,10 +60,159 @@ async function migrate() {
     if (oldSettings !== undefined || oldFonts !== undefined) await chrome.storage.local.remove(F.KEYS.legacy);
 }
 
+const isInjectableUrl = url => {
+    if (typeof url !== "string") return false;
+    try {
+        const u = new URL(url);
+        if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+        if (u.hostname === "chromewebstore.google.com" || u.hostname === "microsoftedge.microsoft.com") return false;
+        return !(u.hostname === "chrome.google.com" && u.pathname.startsWith("/webstore"));
+    }
+    catch { return false; }
+};
+
+async function injectTab(tabId) {
+    if (!chrome.scripting || !chrome.scripting.executeScript || tabId == null) return false;
+    try {
+        await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ["common.js", "content.js"] });
+        return true;
+    }
+    catch {
+        try {
+            await chrome.scripting.executeScript({ target: { tabId }, files: ["common.js", "content.js"] });
+            return true;
+        }
+        catch { return false; }
+    }
+}
+
+async function injectExistingTabs() {
+    if (!chrome.tabs || !chrome.tabs.query || !chrome.scripting || !chrome.scripting.executeScript) return;
+    let tabs;
+    try { tabs = await chrome.tabs.query({}); } catch { return; }
+    await Promise.all((tabs || []).filter(t => t && t.id != null && isInjectableUrl(t.url)).map(t => injectTab(t.id)));
+}
+
+// Executed inside a frame's MAIN world by chrome.scripting.executeScript to re-measure mounted code editors live
+function remeasureEditorsInFrame(probeOnly) {
+    let remeasured = 0, unmeasured = 0;
+    const roots = [document];
+    const seenShadow = new Set();
+
+    try {
+        const collect = (sel, root) => root.querySelectorAll ? root.querySelectorAll(sel) : [];
+        const ROOT_SEL = ".CodeMirror,.cm-editor,.ace_editor,.monaco-editor,.xterm";
+        // Bound open shadow DOM traversal so web-component-wrapped editors are handled without materializing the whole DOM
+        const budget = { left: 1200 };
+        const walkShadows = root => {
+            if (roots.length >= 16 || budget.left <= 0 || !root || typeof document.createTreeWalker !== "function") return;
+            const walker = document.createTreeWalker(root, 1);
+            let el;
+            while (roots.length < 16 && budget.left > 0 && (el = walker.nextNode())) {
+                budget.left--;
+                const sr = el.shadowRoot;
+                if (sr && !seenShadow.has(sr)) {
+                    seenShadow.add(sr);
+                    roots.push(sr);
+                    walkShadows(sr);
+                }
+            }
+        };
+        walkShadows(document);
+
+        let monacosCount = 0;
+        for (let rIdx = 0; rIdx < roots.length; rIdx++) {
+            const root = roots[rIdx];
+
+            // One DOM pass per root for all editor roots instead of five separate selector queries
+            const editorEls = collect(ROOT_SEL, root);
+            for (let i = 0; i < editorEls.length; i++) {
+                const el = editorEls[i];
+                const classes = el.classList;
+                if (classes && classes.contains("CodeMirror")) {
+                    if (el.CodeMirror && typeof el.CodeMirror.refresh === "function") {
+                        if (!probeOnly) el.CodeMirror.refresh();
+                        remeasured++;
+                    }
+                    else unmeasured++;
+                }
+                if (classes && classes.contains("cm-editor")) {
+                    const content = (el.querySelector && el.querySelector(".cm-content")) || (el.matches && el.matches(".cm-content") ? el : null);
+                    const view = (content && content.cmView && content.cmView.view) || (el.cmView && el.cmView.view);
+                    if (view && typeof view.requestMeasure === "function") {
+                        if (!probeOnly) {
+                            if (view.viewState) view.viewState.mustMeasureContent = "refresh";
+                            view.requestMeasure();
+                        }
+                        remeasured++;
+                    }
+                    else unmeasured++;
+                }
+                if (classes && classes.contains("ace_editor")) {
+                    const ed = el.env && el.env.editor;
+                    const r = ed && ed.renderer;
+                    if (r && typeof r.updateFontSize === "function") {
+                        if (!probeOnly) {
+                            if (r.$fontMetrics && typeof r.$fontMetrics.checkForSizeChanges === "function") r.$fontMetrics.checkForSizeChanges(true);
+                            r.updateFontSize();
+                        }
+                        remeasured++;
+                    }
+                    else unmeasured++;
+                }
+                if (classes && classes.contains("monaco-editor")) monacosCount++;
+                if (classes && classes.contains("xterm")) unmeasured++;
+            }
+
+            const proxies = collect(':is(textarea,[contenteditable],[role="textbox"])[autocorrect="off"][spellcheck="false"]', root);
+            for (let i = 0; i < proxies.length; i++) {
+                let inside = false;
+                try { inside = !!proxies[i].closest(ROOT_SEL); } catch {}
+                if (!inside) unmeasured++;
+            }
+        }
+
+        if (monacosCount > 0) {
+            let monacoApi = typeof window.monaco === "object" && window.monaco && window.monaco.editor;
+            if ((!monacoApi || typeof monacoApi.remeasureFonts !== "function") && typeof window.require === "function") {
+                try {
+                    const amd = window.require("vs/editor/editor.api");
+                    if (amd && amd.editor) monacoApi = amd.editor;
+                }
+                catch {}
+            }
+            if (monacoApi && typeof monacoApi.remeasureFonts === "function") {
+                if (!probeOnly) monacoApi.remeasureFonts();
+                remeasured += monacosCount;
+            }
+            else unmeasured += monacosCount;
+        }
+    }
+    catch { return null; }
+
+    return { remeasured, unmeasured };
+}
+
+async function remeasureTabFrame(tabId, frameId, probeOnly) {
+    if (!chrome.scripting || !chrome.scripting.executeScript || tabId == null) return null;
+    try {
+        const target = frameId != null ? { tabId, frameIds: [frameId] } : { tabId };
+        const results = await chrome.scripting.executeScript({
+            target,
+            world: "MAIN",
+            func: remeasureEditorsInFrame,
+            args: [!!probeOnly]
+        });
+        return results && results[0] && results[0].result ? results[0].result : null;
+    }
+    catch { return null; }
+}
+
 chrome.runtime.onInstalled.addListener(async () => {
     await migrate();
     await F.storage.save((await F.storage.load()).settings);
     await refresh();
+    await injectExistingTabs();
 });
 
 chrome.runtime.onStartup.addListener(() => migrate().then(refresh));
@@ -119,35 +268,36 @@ function getTabEntry(tabId) {
     let entry = tabLearned.get(tabId);
     if (!entry) {
         if (tabLearned.size >= MAX_TRACKED_TABS) tabLearned.delete(tabLearned.keys().next().value);
-        tabLearned.set(tabId, (entry = { hosts: new Set(), names: new Set(), learns: 0, reloaded: false }));
+        tabLearned.set(tabId, (entry = { hosts: new Set(), names: new Set(), learns: 0, reloaded: false, cacheHosts: new Set(), caches: 0 }));
     }
     return entry;
 }
 
-function learn(host, names, tabId) {
+function learn(host, names, tabId, silent = false) {
     if (!names.length) return Promise.resolve();
     const cleanNames = F.cleanNameList(names.filter(n => typeof n === "string").slice(0, 24));
     if (!cleanNames.length) return Promise.resolve();
 
     learnChain = learnChain.then(async () => {
-        if (tabId != null) {
-            const entry = getTabEntry(tabId);
+        const entry = tabId != null ? getTabEntry(tabId) : null;
+        if (entry) {
             if (entry.learns >= MAX_TAB_LEARNS || (!entry.hosts.has(host) && entry.hosts.size >= MAX_TAB_HOSTS)) return;
             if (entry.hosts.has(host) && cleanNames.every(n => entry.names.has(n))) return;
             entry.learns++;
             entry.hosts.add(host);
-            for (const n of cleanNames) entry.names.add(n);
-            setBadge(tabId, entry.names.size > 0);
+            if (!silent) {
+                for (const n of cleanNames) entry.names.add(n);
+                setBadge(tabId, entry.names.size > 0);
+            }
         }
 
         const stored = await chrome.storage.local.get([F.KEYS.hints, F.KEYS.settings]);
         const next = F.addHints(stored[F.KEYS.hints], host, cleanNames.slice(0, 20));
         if (next) await chrome.storage.local.set({ [F.KEYS.hints]: next });
 
-        const entry = tabId != null && tabLearned.get(tabId);
         const raw = stored[F.KEYS.settings];
         const ed = raw && typeof raw === "object" && raw.editors && typeof raw.editors === "object" ? raw.editors : null;
-        const canReload = entry && !entry.reloaded && chrome.tabs && chrome.tabs.reload &&
+        const canReload = !silent && entry && !entry.reloaded && chrome.tabs && chrome.tabs.reload &&
             (!raw || raw.enabled !== false) && ed && ed.protect !== false && ed.autoReload === true &&
             !F.isExcluded(host, F.cleanHostList(ed.offSites));
 
@@ -155,6 +305,25 @@ function learn(host, names, tabId) {
             entry.reloaded = true;
             setTimeout(() => { if (tabLearned.get(tabId) === entry) callQuiet(chrome.tabs.reload, tabId); }, 120);
         }
+    }).catch(() => {});
+
+    return learnChain;
+}
+
+function cacheSiteFonts(host, entries, tabId) {
+    const cleanEntries = F.cleanSiteFaces(entries);
+    if (!cleanEntries.length) return Promise.resolve();
+
+    learnChain = learnChain.then(async () => {
+        if (tabId != null) {
+            const entry = getTabEntry(tabId);
+            if (entry.caches >= MAX_TAB_LEARNS || (!entry.cacheHosts.has(host) && entry.cacheHosts.size >= MAX_TAB_HOSTS)) return;
+            entry.caches++;
+            entry.cacheHosts.add(host);
+        }
+        const stored = await chrome.storage.local.get(F.KEYS.siteFonts);
+        const next = F.addSiteFaces(stored[F.KEYS.siteFonts], host, cleanEntries);
+        if (next) await chrome.storage.local.set({ [F.KEYS.siteFonts]: next });
     }).catch(() => {});
 
     return learnChain;
@@ -176,7 +345,17 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     else if (msg.type === "rme:learn" && typeof msg.host === "string" && Array.isArray(msg.names)) {
         const host = verifiedLearnHost(msg.host, sender);
         if (!host) return;
-        learn(host, msg.names, tabId).then(() => safeReply(reply, true));
+        learn(host, msg.names, tabId, !!msg.silent).then(() => safeReply(reply, true));
+        return true;
+    }
+    else if (msg.type === "rme:cacheFonts" && typeof msg.host === "string" && Array.isArray(msg.entries)) {
+        const host = verifiedLearnHost(msg.host, sender);
+        if (!host) return;
+        cacheSiteFonts(host, msg.entries, tabId).then(() => safeReply(reply, true));
+        return true;
+    }
+    else if (msg.type === "rme:remeasureEditors" && tabId != null) {
+        remeasureTabFrame(tabId, sender.frameId, !!msg.probeOnly).then(res => safeReply(reply, res), () => safeReply(reply, null));
         return true;
     }
     else if (msg.type === "rme:refresh" && !(sender && sender.tab)) {

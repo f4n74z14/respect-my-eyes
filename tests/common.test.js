@@ -273,4 +273,29 @@ t("builds JS FontFace specs", () => {
     assert.deepStrictEqual(F.jsFontFaceSpecs("Evil", "sans", "Arial", null, { weight: "400;bad", style: "normal", stretch: "normal" }), []);
 });
 
+t("site font pre-declaration cache", () => {
+    const cleaned = F.cleanSiteFaces([
+        ["Inter", "sans"],
+        ["inter", "serif"],
+        ["-apple-system", "sans"],
+        ["BadCat", "cursive"],
+        ["Termoli", "serif", "1 1000", "normal", "normal"],
+        ["Evil", "sans", "400;}body{", "normal", "normal"]
+    ]);
+    assert.deepStrictEqual(cleaned, [
+        ["Inter", "sans"],
+        ["Termoli", "serif", "1 1000", "normal", "normal"]
+    ], "deduplicates, keeps valid descriptors, drops reserved/invalid entries");
+
+    let c = F.addSiteFaces({}, "Site.Test", [["Inter", "sans"]]);
+    assert.deepStrictEqual(c, { "site.test": [["Inter", "sans"]] });
+    assert.strictEqual(F.addSiteFaces(c, "site.test", [["inter", "sans"]]), null, "skips no-op write");
+    assert.strictEqual(F.addSiteFaces(c, "__proto__", [["Foo", "sans"]]), null, "rejects prototype key");
+
+    let many = {};
+    for (let i = 0; i < F.SITE_CACHE_LIMITS.hosts + 3; i++) many = F.addSiteFaces(many, `s${i}.test`, [["Foo", "sans"]]);
+    assert.strictEqual(Object.keys(many).length, F.SITE_CACHE_LIMITS.hosts, "LRU caps host count");
+    assert.ok(!("s0.test" in many) && "s202.test" in many);
+});
+
 console.log("common.test.js: " + n + " groups passed");

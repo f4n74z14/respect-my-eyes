@@ -70,8 +70,7 @@
 
         bindSwitch("siteOn", on, async enable => {
             settings.excludedSites = setSiteFlag(settings.excludedSites, enable);
-            if (!enable) needsReload("Reload to restore original fonts.");
-            else restoreBanner();
+            restoreBanner();
             await save();
             renderSite();
         });
@@ -124,7 +123,6 @@
                 else { card.classList.add("gone"); setTimeout(finishRemove, delay); }
 
                 toast(`Added \u201c${name}\u201d as ${SITE_CATS.find(c => c[0] === category)[1].toLowerCase()}`);
-                if (category === "ignore") needsReload("Reload to restore icon font.", true);
             }
         });
 
@@ -236,6 +234,10 @@
                 lastEditorsSig = "hidden";
                 $("editorsBox").hidden = true;
             }
+            if (baseBanner === "Reload once to use your font in editors.") {
+                baseBanner = "";
+                restoreBanner();
+            }
             return;
         }
 
@@ -256,7 +258,10 @@
         bindSwitch("edSwitch", !siteOff && protectOn, async protect => {
             settings.editors.offSites = setSiteFlag(settings.editors.offSites, protect);
             await save();
-            needsReload(protect ? "Reload to protect editors." : "Reload to apply change.", true);
+            if (report && report.editors && report.editors.length && report.canLiveRemeasure !== true) {
+                needsReload(protect ? "Reload to protect editors." : "Reload to apply change.", true);
+            }
+            else restoreBanner();
         });
         $("edSwitch").disabled = !protectOn;
 
@@ -282,16 +287,41 @@
         );
 
         if (late.length && !hadLate) needsReload("Reload once to use your font in editors.", true);
+        else if (!late.length && baseBanner === "Reload once to use your font in editors.") {
+            baseBanner = "";
+            restoreBanner();
+        }
+    }
+
+    const isInjectableWebUrl = url => !!url && /^https?:$/.test(url.protocol) && !BROWSER_STORES.has(url.hostname) &&
+        !(url.hostname === "chrome.google.com" && url.pathname.startsWith("/webstore"));
+
+    async function tryInjectActiveTab(targetTab) {
+        if (!targetTab || targetTab.id == null || !chrome.scripting || !chrome.scripting.executeScript) return false;
+        let url = null;
+        try { url = new URL(targetTab.url || targetTab.pendingUrl || ""); } catch { return false; }
+        if (!isInjectableWebUrl(url)) return false;
+
+        try {
+            await chrome.scripting.executeScript({ target: { tabId: targetTab.id, allFrames: true }, files: ["common.js", "content.js"] });
+            return true;
+        }
+        catch {
+            try {
+                await chrome.scripting.executeScript({ target: { tabId: targetTab.id }, files: ["common.js", "content.js"] });
+                return true;
+            }
+            catch { return false; }
+        }
     }
 
     // Where the extension cannot run, and what to tell the user
     function explainNoReport(url) {
-        const web = !!url && /^https?:$/.test(url.protocol) && !BROWSER_STORES.has(url.hostname) &&
-            !(url.hostname === "chrome.google.com" && url.pathname.startsWith("/webstore"));
+        const web = isInjectableWebUrl(url);
 
         $("note").hidden = false;
 
-        if (web) {      // a tab that was open before the extension was installed, enabled, or updated
+        if (web) {      // a tab that could not be scripted cleanly
             $("note").textContent = "Extension not running yet \u2014 fonts replace after reload.";
             needsReload("Reload this page to start.", true);
         }
@@ -382,14 +412,11 @@
         syncManualKeys();
         applyFonts(settings, bf);
 
-        const initialEnabled = settings.enabled;
         bindSwitch("enabled", settings.enabled, async on => {
             settings.enabled = on;
             await save();
             $("app").classList.toggle("off", !on);
-            if (!on) needsReload("Reload to restore original fonts.");
-            else if (!initialEnabled) needsReload("Reload to apply your fonts.");
-            else restoreBanner();
+            restoreBanner();
         });
         $("app").classList.toggle("off", !settings.enabled);
         $("options").onclick = () => openSettings();
@@ -424,6 +451,20 @@
             if (state && Array.isArray(state.learned)) lastTabLearned = state.learned;
         }
         catch { report = null; }
+
+        if (!report && tab && await tryInjectActiveTab(tab)) {
+            await new Promise(r => setTimeout(r, 80));
+            try {
+                let { rep, state } = await fetchTabInfo(false);
+                if (!rep) {
+                    await new Promise(r => setTimeout(r, 120));
+                    ({ rep, state } = await fetchTabInfo(false));
+                }
+                report = rep;
+                if (state && Array.isArray(state.learned)) lastTabLearned = state.learned;
+            }
+            catch { report = null; }
+        }
 
         if (report) host = report.host;
         else {

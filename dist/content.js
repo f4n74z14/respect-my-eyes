@@ -18,6 +18,11 @@
     const unquote = s => s.replace(/^\s*["']|["']\s*$/g, "");
 
     const VAR_SCOPE = /^(?::root|:host|html|body)\b|^:(?:where|is)\(\s*(?::root|:host|html|body)\b/i;
+    const isVarScope = sel => {
+        if (!sel) return false;
+        const c0 = sel.charCodeAt(0);
+        return (c0 === 58 || c0 === 104 || c0 === 98 || c0 === 72 || c0 === 66) && VAR_SCOPE.test(sel);
+    };
     const SAFE_VAR_PROP = /^--[a-zA-Z0-9_-]{1,120}$/;
     const PRE_WS = /^(pre|break-spaces)/;
     const SKIP_SUBTREE = new Set(["svg", "script", "style", "noscript", "template", "head"]);
@@ -39,11 +44,20 @@
 
     // Page-lifetime state (survives live settings reloads)
     const page = {
-        lateNames: new Map(),           // mono fonts revealed by running editors: left untouched until reload
+        lateNames: new Map(),           // mono fonts revealed by running editors: left untouched until reload (unless live-remeasurable)
         learnQueue: new Set(),
         ourFaces: new WeakSet(),        // FontFaces belonging to baseSink, siteSink, or syncJsFaces
         checkedJs: new WeakMap(),       // memoized CSS-backed (false) vs JS-added (true) probe result
         seenEditors: new WeakSet(),
+        deletedFaces: [],               // { parent, family, cssText } saved before deleting page @font-face rules so disable/exclude/icon-restore reverts live
+        prevManual: null,
+        editorCanRemeasure: null,
+        hadEditors: false,
+        pendingRemeasure: false,
+        learnSettling: false,
+        learnSettleAgain: false,
+        remeasureTimer: 0,
+        remeasureRaf: 0,
         lateEditorScans: 0,
         listening: false
     };
@@ -76,10 +90,10 @@
         sampled: new Set(),
         checkedUnknownFaces: new Set(),
         cachedSiteKeys: new Set(),
+        siteFontsDirty: false,
         scanQueue: [],
         scanSeen: null,
         scanStreaming: false,
-        scanChanged: false,
         scanRules: 0,
         scanSheets: 0,
         hasUnreadable: false,
@@ -194,11 +208,12 @@
         if (page.lateNames.size > 0) return true;
         if (!cfg || !cfg.settings.editors.protect || !cfg.editorRootSel) return false;
         if (editorPresentCache === null) editorPresentCache = !!document.querySelector(cfg.editorRootSel);
+        if (editorPresentCache) page.hadEditors = true;
         return editorPresentCache;
     }
 
     function ruleTouchesEditor(sel) {
-        if (!cfg.protectSel || !sel || sel === "*" || sel.length > LIMITS.selectorLen || VAR_SCOPE.test(sel)) return false;
+        if (!cfg.protectSel || !sel || sel === "*" || sel.length > LIMITS.selectorLen || isVarScope(sel)) return false;
         if (st.touchesEditor.has(sel)) return st.touchesEditor.get(sel);
         let hit = false;
         try {
@@ -236,6 +251,7 @@
         }
         if (st.faces.size >= LIMITS.faces) return false;
         st.faces.set(lower, { name, cat });
+        st.siteFontsDirty = true;
         if (st.jsFaces.size) st.syncJs = true;
         return true;
     }
@@ -298,9 +314,8 @@
     function onStyleRule(rule, parentSel) {
         const sm = rule.styleMap;
         if (sm && !sm.has("font-family")) {
-            if (sm.size === 0) return "";
             const sel = resolveRuleSel(rule, parentSel);
-            if (sel && VAR_SCOPE.test(sel)) {
+            if (isVarScope(sel)) {
                 const style = rule.style;
                 if (style.length) overrideCustomProps(style, sel);
             }
@@ -333,7 +348,7 @@
             addVarSel(sel);
         }
 
-        if (sel && style.length && VAR_SCOPE.test(sel)) overrideCustomProps(style, sel);
+        if (style.length && isVarScope(sel)) overrideCustomProps(style, sel);
         return sel || "";
     }
 
@@ -412,7 +427,7 @@
                 }
             }
             else if (isRule(rule, CFace, 5)) {
-                if (st.faceRules.length < LIMITS.faceRules) st.faceRules.push({ rule, parent: fr.parent });
+                if (st.faceRules.length < LIMITS.faceRules) st.faceRules.push({ rule, parent: fr.parent, index: fr.idx - 1 });
             }
             else if (isRule(rule, CImport, 3)) {
                 if (rule.styleSheet && fr.depth < 4) pushSheetFrame(rule.styleSheet, fr.depth + 1);
@@ -459,7 +474,7 @@
             let family;
             try { family = norm(unquote(entry.rule.style.getPropertyValue("font-family"))); }
             catch { if (kept) kept.push(entry); continue; }
-            if (family) st.webFaces.add(family);
+            if (family && !st.webFaces.has(family)) { st.webFaces.add(family); st.siteFontsDirty = true; }
             if (!st.faces.has(family) && !cfg.baseKeys.has(family) && !cfg.cachedCats.has(family)) {
                 if (kept) kept.push(entry);
                 continue;
@@ -467,19 +482,34 @@
             if (!kept) kept = i ? st.faceRules.slice(0, i) : [];
             if (!byParent) byParent = new Map();
             let targets = byParent.get(entry.parent);
-            if (!targets) byParent.set(entry.parent, (targets = new Set()));
-            targets.add(entry.rule);
+            if (!targets) byParent.set(entry.parent, (targets = []));
+            targets.push(entry);
         }
         if (!byParent) return;
         st.faceRules = kept;
 
-        for (const [parent, targets] of byParent) {
+        for (const [parent, entries] of byParent) {
             try {
                 const rules = parent.cssRules;
                 let count = st.processed.get(parent);
-                for (let i = rules.length - 1; i >= 0; i--) {
-                    if (!targets.has(rules[i])) continue;
+                entries.sort((a, b) => (b.index || 0) - (a.index || 0));
+                for (let e = 0; e < entries.length; e++) {
+                    const entry = entries[e];
+                    let i = entry.index;
+                    if (i === undefined || rules[i] !== entry.rule) {
+                        i = -1;
+                        for (let r = rules.length - 1; r >= 0; r--) {
+                            if (rules[r] === entry.rule) { i = r; break; }
+                        }
+                        if (i < 0) continue;
+                    }
+                    let cssText = "", family = "";
+                    try { cssText = rules[i].cssText || ""; } catch {}
+                    try { family = norm(unquote(rules[i].style.getPropertyValue("font-family"))); } catch {}
                     parent.deleteRule(i);
+                    if (cssText && page.deletedFaces.length < LIMITS.faceRules) {
+                        page.deletedFaces.push({ parent, family, cssText });
+                    }
                     if (count !== undefined && i < count) count--;
                     for (let q = 0; q < st.scanQueue.length; q++) {
                         const fr = st.scanQueue[q];
@@ -491,6 +521,27 @@
             catch {}
         }
         if (document.fonts && st && st.fontCount >= 0) st.fontCount = document.fonts.size;
+    }
+
+    function restoreDeletedFaces(shouldRestore) {
+        if (!page.deletedFaces.length) return false;
+        let changed = false;
+        const kept = [];
+        for (let i = 0; i < page.deletedFaces.length; i++) {
+            const entry = page.deletedFaces[i];
+            if (!shouldRestore(entry)) { kept.push(entry); continue; }
+            try {
+                const rules = entry.parent && entry.parent.cssRules;
+                if (rules && typeof entry.parent.insertRule === "function") {
+                    entry.parent.insertRule(entry.cssText, rules.length);
+                    changed = true;
+                }
+            }
+            catch {}
+        }
+        page.deletedFaces = kept;
+        if (changed && document.fonts && st && st.fontCount >= 0) st.fontCount = document.fonts.size;
+        return changed;
     }
 
     // -----------------------------------------------------------------------------------------------------------------
@@ -533,7 +584,7 @@
             const family = unquote(String(f.family || "")).slice(0, 200);
             const lower = norm(family);
             if (!lower) continue;
-            st.webFaces.add(lower);
+            if (!st.webFaces.has(lower)) { st.webFaces.add(lower); st.siteFontsDirty = true; }
 
             const weight = String(f.weight || "").slice(0, 40), style = String(f.style || "").slice(0, 40), stretch = String(f.stretch || "normal").slice(0, 40);
             const isJs = isJsFontFace(f, fonts);
@@ -560,6 +611,7 @@
                     st.faceKeys.add(key);
                     if (st.pageFaces.size < LIMITS.pageFaces) {
                         st.pageFaces.set(key, desc || { family, lower, weight, style, stretch });
+                        st.siteFontsDirty = true;
                         changed = true;
                     }
                 }
@@ -670,7 +722,7 @@
         }
         for (let i = 0; i < st.vars.length; i++) out.push(st.vars[i]);
 
-        if (!st.bodyCat && document.body) {
+        if (!st.bodyCat && document.body && !st.scanQueue.length && (document.readyState !== "loading" || !hasPendingSheets())) {
             const a = analyze(computedFamily(document.body));
             if (a && isCat(a.cat)) st.bodyCat = a.cat;
         }
@@ -777,16 +829,115 @@
             registerComputed(computedFamily(el), el, editorState);
     }
 
-    function flushLearn() {
+    function clearRemeasureTimers() {
+        if (page.remeasureTimer) { clearTimeout(page.remeasureTimer); page.remeasureTimer = 0; }
+        if (page.remeasureRaf && typeof cancelAnimationFrame === "function") {
+            cancelAnimationFrame(page.remeasureRaf);
+            page.remeasureRaf = 0;
+        }
+    }
+
+    function requestRemeasure(probeOnly, done) {
+        let settled = false, timer = 0;
+        const finish = res => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            const valid = res && typeof res.remeasured === "number" && typeof res.unmeasured === "number" ? res : null;
+            done(valid);
+        };
+        try {
+            const ret = chrome.runtime.sendMessage({ type: "rme:remeasureEditors", probeOnly: !!probeOnly }, res => {
+                try { void chrome.runtime.lastError; } catch {}
+                finish(res);
+            });
+            if (ret && typeof ret.then === "function") ret.then(finish, () => finish(null));
+        }
+        catch { finish(null); }
+        if (!settled) timer = setTimeout(() => finish(null), 250);
+    }
+
+    function scheduleEditorRemeasure() {
+        if (!cfg || page.remeasureTimer || page.remeasureRaf) return;
+        page.pendingRemeasure = false;
+        const exec = () => {
+            clearRemeasureTimers();
+            if (!cfg) return;
+            requestRemeasure(false, res => {
+                if (!cfg || !res) return;
+                const canLive = res.remeasured > 0 && res.unmeasured === 0;
+                if (page.editorCanRemeasure !== canLive) {
+                    page.editorCanRemeasure = canLive;
+                    if (st) st.lastReport = null;
+                }
+            });
+        };
+        if (typeof requestAnimationFrame === "function" && !document.hidden) {
+            page.remeasureTimer = setTimeout(exec, 64);
+            page.remeasureRaf = requestAnimationFrame(exec);
+        }
+        else {
+            page.remeasureTimer = setTimeout(exec, 16);
+        }
+    }
+
+    function flushLearn(silent = false) {
         if (!page.learnQueue.size) return;
         const names = [...page.learnQueue].slice(0, LIMITS.learnPerPage);
         page.learnQueue.clear();
-        try { Promise.resolve(chrome.runtime.sendMessage({ type: "rme:learn", host: location.hostname, names })).catch(() => {}); }
+        try {
+            const msg = { type: "rme:learn", host: location.hostname, names };
+            if (silent) msg.silent = true;
+            Promise.resolve(chrome.runtime.sendMessage(msg)).catch(() => {});
+        }
         catch {}
     }
 
+    function settleLearn() {
+        if (!page.learnQueue.size) {
+            if (page.pendingRemeasure && cfg && st) scheduleEditorRemeasure();
+            return;
+        }
+        if (page.learnSettling) { page.learnSettleAgain = true; return; }
+        page.learnSettling = true;
+        const ownerCfg = cfg, ownerSt = st;
+
+        requestRemeasure(true, res => {
+            page.learnSettling = false;
+            const retry = page.learnSettleAgain;
+            page.learnSettleAgain = false;
+            if (!cfg || cfg !== ownerCfg || st !== ownerSt) return;
+
+            const canLive = !!(res && res.remeasured > 0 && res.unmeasured === 0);
+            if (res) page.editorCanRemeasure = canLive;
+            else if (page.editorCanRemeasure === null) page.editorCanRemeasure = false;
+
+            if (!canLive) {
+                flushLearn(false);
+                if (page.pendingRemeasure) scheduleEditorRemeasure();
+                if (retry && page.learnQueue.size) settleLearn();
+                return;
+            }
+
+            const names = [...page.learnQueue].slice(0, LIMITS.learnPerPage);
+            let promoted = false;
+            for (let i = 0; i < names.length; i++) {
+                const name = names[i], lower = norm(name);
+                page.lateNames.delete(lower);
+                if (registerFace(name, lower, "mono", false)) promoted = true;
+            }
+            flushLearn(true);
+            page.pendingRemeasure = true;
+            if (st) st.lastReport = null;
+            if (promoted) commit();
+            scheduleEditorRemeasure();
+            if (retry && page.learnQueue.size) settleLearn();
+        });
+    }
+
     function flushSiteFonts() {
-        if (!cfg || !st || st.cachedSiteKeys.size >= F.SITE_CACHE_LIMITS.names) return;
+        if (!cfg || !st || !st.siteFontsDirty || st.cachedSiteKeys.size >= F.SITE_CACHE_LIMITS.names) return;
+        st.siteFontsDirty = false;
         const out = [];
         st.faces.forEach((f, lower) => {
             if (!st.webFaces.has(lower) || out.length >= F.SITE_CACHE_LIMITS.names || cfg.baseKeys.has(lower) || st.cachedSiteKeys.has(lower)) return;
@@ -826,16 +977,24 @@
         page.lateEditorScans++;
 
         let added = false;
+        page.hadEditors = true;
         walkElements(root, 2000, el => {
             if (el.shadowRoot && scanShadowRoot(el.shadowRoot)) added = true;
             if (sampleElement(el, true)) added = true;
         });
-        flushLearn();
         if (added) commit();
+        settleLearn();
     }
 
-    const nextBg = typeof requestIdleCallback === "function"
-        ? fn => requestIdleCallback(fn, { timeout: 250 })
+    const nextFast = typeof MessageChannel === "function"
+        ? (() => {
+            const ch = new MessageChannel();
+            const q = [];
+            if (typeof ch.port1.unref === "function") ch.port1.unref();
+            if (typeof ch.port2.unref === "function") ch.port2.unref();
+            ch.port1.onmessage = () => { const fn = q.shift(); if (fn) fn(); };
+            return fn => { q.push(fn); ch.port2.postMessage(null); };
+        })()
         : fn => setTimeout(fn, 0);
     const isInputPending = typeof navigator === "object" && navigator.scheduling && typeof navigator.scheduling.isInputPending === "function"
         ? () => navigator.scheduling.isInputPending()
@@ -902,8 +1061,8 @@
             if (st !== ownerSt) return;
             ownerSt.sampling = false;
             if (!varsOnly) ownerSt.needsResample = false;
-            flushLearn();
             if (added) commit();
+            settleLearn();
             flushSiteFonts();
             if (ownerSt.sampleAgain) {
                 const fullAgain = ownerSt.sampleAgainFull;
@@ -912,27 +1071,31 @@
             }
         };
 
-        const chunk = deadline => {
+        const chunk = () => {
             if (!cfg || st !== ownerSt) return;
             editorPresentCache = editorRootsCache = null;
             const editorState = hasEditor() ? null : false;
-            const { idle, sliceEnd } = sliceBudget(deadline, 10, 8);
+            const sliceEnd = performance.now() + 8;
 
             if (!varsDone) {
                 varPos.steps = 0;
                 const done = sampleVarSlice(varQueue, varPos, editorState, sliceEnd);
                 if (varPos.added) added = true;
-                if (!done) { nextBg(chunk); return; }
+                if (!done) { nextFast(chunk); return; }
                 varsDone = true;
-                if (varPos.steps > 0 && (isInputPending() || performance.now() >= sliceEnd)) { nextBg(chunk); return; }
+                if (varPos.steps > 0 && (isInputPending() || performance.now() >= sliceEnd)) {
+                    if (added) { added = false; commit(); }
+                    nextFast(chunk);
+                    return;
+                }
             }
 
             const full = ownerSt.hasUnreadable || ownerSt.needsResample || ownerSt.varSelsOverflow;
             let step = 0;
 
             while (visited < LIMITS.sampleDom && ownerSt.sampled.size < LIMITS.sampled) {
-                if ((step & 15) === 0 && (step > 0 || idle) && (isInputPending() || performance.now() >= sliceEnd || (!idle && step >= LIMITS.chunk))) {
-                    nextBg(chunk);
+                if ((step & 15) === 0 && step > 0 && (isInputPending() || performance.now() >= sliceEnd || step >= LIMITS.chunk)) {
+                    nextFast(chunk);
                     return;
                 }
                 const el = nextElement(cursor);
@@ -958,12 +1121,12 @@
             }
 
             if (added && (isInputPending() || performance.now() >= sliceEnd - 2)) {
-                nextBg(() => { if (cfg && st === ownerSt) finish(); else ownerSt.sampling = false; });
+                nextFast(() => { if (cfg && st === ownerSt) finish(); else ownerSt.sampling = false; });
                 return;
             }
             finish();
         };
-        nextBg(chunk);
+        nextFast(chunk);
     }
 
     const clearTextareaMirrors = () => {
@@ -1016,29 +1179,36 @@
         if (!cfg || st.timer) return;
         const now = Date.now();
         if (now - st.winStart > 2000) { st.winStart = now; st.winCount = 0; }
-        if (st.winCount >= 15) delay = Math.max(delay, 500);
+        if (document.readyState === "complete" && st.winCount >= 15) delay = Math.max(delay, 500);
         st.timer = setTimeout(() => { st.timer = 0; run(); }, delay);
     }
 
-    function sliceBudget(deadline, maxIdle, fallback) {
-        const idle = !!(deadline && typeof deadline.timeRemaining === "function" && !deadline.didTimeout);
-        const sliceMs = idle ? Math.max(0, Math.min(maxIdle, deadline.timeRemaining() - 2)) : fallback;
-        return { idle, sliceEnd: performance.now() + sliceMs };
+    function hasPendingSheets() {
+        try {
+            for (const el of document.querySelectorAll('link[rel~="stylesheet" i]')) {
+                if (!el.sheet && !el.disabled && (el.getAttribute("href") || "").trim()) return true;
+            }
+        }
+        catch {}
+        return false;
+    }
+
+    function canLockBodyCat() {
+        return !!document.body && !st.scanQueue.length && (document.readyState !== "loading" || !hasPendingSheets());
     }
 
     function applyScanResults(changed, forceRebuild) {
         editorPresentCache = editorRootsCache = null;
-        flushLearn();
         if (forceRebuild && cfg.settings.mono.textarea) syncTextareaMirrors();
         if (changed || forceRebuild || st.syncJs) rebuild();
         if (changed && st.faceRules.length) deleteFontFaces();
+        settleLearn();
         if (changed) flushSiteFonts();
     }
 
-    function finishCssomStream(ownerSt) {
-        const changed = ownerSt.scanChanged | readPageFaces();
-        ownerSt.scanChanged = false;
-        applyScanResults(changed, false);
+    function finishCssomStream(ownerSt, scanDelta) {
+        const faceDelta = readPageFaces();
+        applyScanResults(!!(scanDelta || faceDelta), !ownerSt.lastCssSig || (!ownerSt.bodyCat && canLockBodyCat()));
         const needFull = !ownerSt.sampledOnce || ownerSt.needsResample;
         if (needFull || ownerSt.pendingVarSels.size) sample(!needFull);
         else flushSiteFonts();
@@ -1048,25 +1218,20 @@
         const ownerSt = st;
         if (!cfg || !ownerSt || ownerSt.scanStreaming || !ownerSt.scanQueue.length) return;
         ownerSt.scanStreaming = true;
-        const cssomChunk = deadline => {
+        nextFast(() => {
             if (!cfg || st !== ownerSt) return;
             ownerSt.scanStreaming = false;
             editorPresentCache = editorRootsCache = null;
-            const { sliceEnd } = sliceBudget(deadline, 8, 6);
-            if (stepScan(sliceEnd, true)) ownerSt.scanChanged = true;
+            const delta = stepScan(performance.now() + 12, true);
             editorPresentCache = editorRootsCache = null;
 
             if (ownerSt.scanQueue.length) {
+                if (delta) applyScanResults(true, false);
                 scheduleCssomStream();
                 return;
             }
-            if (isInputPending() || performance.now() >= sliceEnd - 2) {
-                nextBg(() => { if (cfg && st === ownerSt) finishCssomStream(ownerSt); });
-                return;
-            }
-            finishCssomStream(ownerSt);
-        };
-        nextBg(cssomChunk);
+            finishCssomStream(ownerSt, delta);
+        });
     }
 
     function run() {
@@ -1075,12 +1240,11 @@
         if (st.scanStreaming) { enqueueLists(document); return; }
         editorPresentCache = editorRootsCache = null;
         enqueueLists(document);
-        const scanDelta = stepScan(performance.now() + 5, false);
+        const scanDelta = stepScan(performance.now() + 12, false);
         const changed = scanDelta | readPageFaces();
 
-        applyScanResults(changed, !st.lastCssSig || !st.bodyCat);
+        applyScanResults(changed, !st.lastCssSig || (!st.bodyCat && canLockBodyCat()));
         if (st.scanQueue.length) {
-            if (scanDelta) st.scanChanged = true;
             scheduleCssomStream();
         }
         else if (changed || !st.sampledOnce || st.needsResample) {
@@ -1094,13 +1258,14 @@
         if (page.listening) return;
         page.listening = true;
 
-        let obsHeadOnly = !!(document.head && document.body);
+        let obsRootsBound = !!(document.head && document.body);
         const obs = new MutationObserver(muts => {
-            const unlockedBody = !obsHeadOnly && document.head && document.body;
+            const unlockedBody = !obsRootsBound && document.head && document.body;
             if (unlockedBody) {
                 obs.disconnect();
                 obs.observe(document.head, { childList: true });
-                obsHeadOnly = true;
+                obs.observe(document.body, { childList: true });
+                obsRootsBound = true;
             }
             for (const m of muts) {
                 for (const n of m.addedNodes) {
@@ -1114,14 +1279,21 @@
                 schedule(document.readyState === "loading" ? 0 : 150);
             }
         });
-        const obsRoot = obsHeadOnly ? document.head : (document.documentElement || document);
-        if (obsRoot) obs.observe(obsRoot, { childList: true, subtree: !obsHeadOnly });
+        if (obsRootsBound) {
+            obs.observe(document.head, { childList: true });
+            obs.observe(document.body, { childList: true });
+        }
+        else {
+            const obsRoot = document.documentElement || document;
+            if (obsRoot) obs.observe(obsRoot, { childList: true, subtree: true });
+        }
 
         const onReady = () => {
-            if (!obsHeadOnly && document.head) {
+            if (!obsRootsBound && document.head) {
                 obs.disconnect();
                 obs.observe(document.head, { childList: true });
-                obsHeadOnly = true;
+                if (document.body) obs.observe(document.body, { childList: true });
+                obsRootsBound = !!document.body;
             }
             schedule(0);
         };
@@ -1137,6 +1309,22 @@
         }, true);
         if (document.fonts) document.fonts.addEventListener("loadingdone", () => { if (st) { st.fontsDirty = true; schedule(50); } });
         window.addEventListener("load", () => schedule(50), { once: true });
+
+        let lastHref = location.href;
+        const onSpaNav = () => {
+            if (!cfg || !st || location.href === lastHref) return;
+            lastHref = location.href;
+            if (st.sampled.size >= LIMITS.sampled / 2) st.sampled.clear();
+            st.needsResample = true;
+            schedule(80);
+        };
+        if (self.navigation && typeof self.navigation.addEventListener === "function") {
+            self.navigation.addEventListener("navigatesuccess", onSpaNav);
+        }
+        else {
+            window.addEventListener("popstate", onSpaNav);
+            window.addEventListener("hashchange", onSpaNav);
+        }
     }
 
     function editorSelector(editors, textareaMono) {
@@ -1148,9 +1336,12 @@
     function turnOff(reason) {
         cfg = null;
         offReason = reason;
-        if (st && st.timer) clearTimeout(st.timer);
+        if (st) clearTimeout(st.timer);
+        clearRemeasureTimers();
+        page.pendingRemeasure = false;
         clearJsFaces();
         st = null;
+        restoreDeletedFaces(() => true);
         clearTextareaMirrors();
         baseSink.set("");
         siteSink.set("");
@@ -1159,7 +1350,8 @@
 
     function configure(settings, bf, hints, siteFonts) {
         clearJsFaces();
-        if (st && st.timer) clearTimeout(st.timer);
+        if (st) clearTimeout(st.timer);
+        clearRemeasureTimers();
         st = freshState();
 
         if (!settings.enabled) return turnOff("disabled");
@@ -1169,6 +1361,21 @@
         const { fonts, monoSize, monoScale } = F.resolveFonts(settings, bf);
         const matchers = F.buildMatchers(settings);
         const chosenLower = new Set(CATS.map(c => norm(fonts[c].name)));
+
+        restoreDeletedFaces(e =>
+            F.classifyName(e.family, matchers) === "icon" ||
+            chosenLower.has(e.family) ||
+            (!!page.prevManual && page.prevManual.has(e.family) && !matchers.manual.has(e.family) && !F.classifyName(e.family, matchers))
+        );
+        page.prevManual = new Map(matchers.manual);
+
+        const protectSel = editorSelector(settings.editors, settings.mono.textarea);
+        const editorsOffSite = matchesHosts(settings.editors.offSites);
+        if (!protectSel || editorsOffSite) {
+            page.lateNames.clear();
+            page.learnQueue.clear();
+        }
+
         const host = location.hostname;
         const altHost = host && host.includes(".") && !/^\d[\d.]+$/.test(host) ? (host.startsWith("www.") ? host.slice(4) : `www.${host}`) : "";
         const hostHints = hints ? [
@@ -1208,11 +1415,17 @@
             else siteFaces.push({ name, lower, cat });
         }
 
+        const editorRootSel = [...F.EDITOR_ROOTS, ...settings.editors.selectors.filter(F.validSelector)].join(",");
+        if (!page.hadEditors && editorRootSel) {
+            try { if (document.querySelector(editorRootSel)) page.hadEditors = true; } catch {}
+        }
+        if (page.hadEditors) page.pendingRemeasure = true;
+
         cfg = {
             settings, fonts, monoSize, monoScale, chosenLower, hintNames, siteFaces, cachedCats, baseKeys, matchers,
-            protectSel: editorSelector(settings.editors, settings.mono.textarea),
-            editorRootSel: [...F.EDITOR_ROOTS, ...settings.editors.selectors.filter(F.validSelector)].join(","),
-            editorsOffSite: matchesHosts(settings.editors.offSites)
+            protectSel,
+            editorRootSel,
+            editorsOffSite
         };
 
         const applyBase = () => { baseSink.set(buildBaseCss()); attach(); };
@@ -1220,6 +1433,7 @@
         else applyBase();
         listen();
         if (document.readyState !== "loading" || (document.body && document.styleSheets && document.styleSheets.length)) schedule(0);
+        else if (page.pendingRemeasure) scheduleEditorRemeasure();
     }
 
     const load = () => F.storage.load().then(({ settings, bf, hints, siteFonts }) => configure(settings, bf, hints, siteFonts)).catch(() => {});
@@ -1247,6 +1461,7 @@
             }
         }
         catch {}
+        if (found.size) page.hadEditors = true;
         return [...found.values()].slice(0, 6);
     }
 
@@ -1292,19 +1507,31 @@
     }
 
     function buildReport(live = false) {
-        const base = { host: location.hostname, active: !!cfg, reason: offReason, unknown: [], deferred: [], editors: [], protect: false, siteOff: false };
+        const base = {
+            host: location.hostname,
+            active: !!cfg,
+            reason: offReason,
+            unknown: [],
+            deferred: [],
+            editors: [],
+            protect: false,
+            siteOff: false,
+            canLiveRemeasure: page.editorCanRemeasure
+        };
         if (!cfg) return base;
         const now = Date.now();
         if (live && st && st.lastReport && now - st.lastReportAt < 900) return st.lastReport;
 
         if (document.fonts && st && st.fontCount >= 0 && document.fonts.size !== st.fontCount) schedule(0);
+        const editors = findEditors();
         const rep = {
             ...base,
             protect: !!cfg.protectSel,
             siteOff: cfg.settings.editors.protect && cfg.editorsOffSite,
-            editors: findEditors(),
+            editors,
             deferred: [...page.lateNames.values()],
-            unknown: findUnknownFonts()
+            unknown: findUnknownFonts(),
+            canLiveRemeasure: page.editorCanRemeasure
         };
         if (st) { st.lastReport = rep; st.lastReportAt = now; }
         return rep;
@@ -1314,7 +1541,35 @@
         if (window === window.top) Promise.resolve(chrome.runtime.sendMessage({ type: "rme:pageStart" })).catch(() => {});
         F.storage.onChange(load);
         chrome.runtime.onMessage.addListener((msg, sender, reply) => {
-            if (msg && msg.type === "rme:report" && window === window.top) reply(buildReport(!!msg.live));
+            if (!msg || msg.type !== "rme:report" || window !== window.top) return;
+            const live = !!msg.live;
+            const rep = buildReport(live);
+            if (!live && rep.active && rep.editors.length && page.editorCanRemeasure === null && !page.learnSettling) {
+                let done = false;
+                requestRemeasure(true, res => {
+                    done = true;
+                    if (cfg && res) {
+                        const canLive = res.remeasured > 0 && res.unmeasured === 0;
+                        if (page.editorCanRemeasure !== canLive) {
+                            page.editorCanRemeasure = canLive;
+                            rep.canLiveRemeasure = canLive;
+                            if (st) st.lastReport = rep;
+                        }
+                    }
+                    reply(rep);
+                });
+                if (!done) return true;
+                return;
+            }
+            if (live && rep.active && rep.editors.length && page.editorCanRemeasure === null && !page.learnSettling) {
+                requestRemeasure(true, res => {
+                    if (cfg && res) {
+                        page.editorCanRemeasure = res.remeasured > 0 && res.unmeasured === 0;
+                        if (st) st.lastReport = null;
+                    }
+                });
+            }
+            reply(rep);
         });
     }
     catch {}
