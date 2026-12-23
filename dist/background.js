@@ -9,6 +9,8 @@ importScripts("common.js");
 const { RME: F } = self;
 const FONT_KEYS = ["available", "standard", "serif", "sansserif", "fixed", "fixedSize", "defaultSize"];
 const MAX_TAB_HOSTS = 8, MAX_TAB_LEARNS = 20, MAX_TRACKED_TABS = 500;
+const BADGE_BG = "#EBCB8B";   // Nord nord13 (--warn)
+const BADGE_FG = "#2E3440";   // Nord nord0 (--fg)
 
 let refreshTimer;
 let learnChain = Promise.resolve();
@@ -30,7 +32,7 @@ async function readBrowserFonts() {
         font("standard"), font("serif"), font("sansserif"), font("fixed"),
         size(() => api.getDefaultFixedFontSize()), size(() => api.getDefaultFontSize())
     ]);
-    fonts.available = !!(fonts.serif || fonts.sansserif || fonts.fixed);
+    fonts.available = Boolean(fonts.serif || fonts.sansserif || fonts.fixed);
     return fonts;
 }
 
@@ -60,48 +62,38 @@ async function migrate() {
     if (oldSettings !== undefined || oldFonts !== undefined) await chrome.storage.local.remove(F.KEYS.legacy);
 }
 
-const isInjectableUrl = url => {
-    if (typeof url !== "string") return false;
-    try {
-        const u = new URL(url);
-        if (u.protocol !== "http:" && u.protocol !== "https:") return false;
-        if (u.hostname === "chromewebstore.google.com" || u.hostname === "microsoftedge.microsoft.com") return false;
-        return !(u.hostname === "chrome.google.com" && u.pathname.startsWith("/webstore"));
-    }
-    catch { return false; }
-};
-
 async function injectTab(tabId) {
     if (!chrome.scripting || !chrome.scripting.executeScript || tabId == null) return false;
-    try {
-        await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ["common.js", "content.js"] });
-        return true;
-    }
-    catch {
+    const run = async allFrames => {
+        const target = allFrames ? { tabId, allFrames: true } : { tabId };
         try {
-            await chrome.scripting.executeScript({ target: { tabId }, files: ["common.js", "content.js"] });
+            const probe = await chrome.scripting.executeScript({ target, func: () => Boolean(globalThis.__rmeLoaded) });
+            if (probe && probe.length && probe.every(r => r && r.result === true)) return true;
+            await chrome.scripting.executeScript({ target, files: ["common.js", "content.js"] });
             return true;
         }
         catch { return false; }
-    }
+    };
+    return (await run(true)) || run(false);
 }
 
 async function injectExistingTabs() {
     if (!chrome.tabs || !chrome.tabs.query || !chrome.scripting || !chrome.scripting.executeScript) return;
     let tabs;
     try { tabs = await chrome.tabs.query({}); } catch { return; }
-    await Promise.all((tabs || []).filter(t => t && t.id != null && isInjectableUrl(t.url)).map(t => injectTab(t.id)));
+    await Promise.all((tabs || []).filter(t => t && t.id != null && F.isInjectableUrl(t.url)).map(t => injectTab(t.id)));
 }
 
 // Executed inside a frame's MAIN world by chrome.scripting.executeScript to re-measure mounted code editors live
-function remeasureEditorsInFrame(probeOnly) {
+function remeasureEditorsInFrame(probeOnly, editorRootSel, editorProxySel) {
     let remeasured = 0, unmeasured = 0;
     const roots = [document];
     const seenShadow = new Set();
 
     try {
         const collect = (sel, root) => root.querySelectorAll ? root.querySelectorAll(sel) : [];
-        const ROOT_SEL = ".CodeMirror,.cm-editor,.ace_editor,.monaco-editor,.xterm";
+        const ROOT_SEL = editorRootSel || ".CodeMirror,.cm-editor,.ace_editor,.monaco-editor,.xterm";
+        const PROXY_SEL = editorProxySel || ':is(textarea,[contenteditable],[role="textbox"])[autocorrect="off"][spellcheck="false"]';
         // Bound open shadow DOM traversal so web-component-wrapped editors are handled without materializing the whole DOM
         const budget = { left: 1200 };
         const walkShadows = root => {
@@ -164,10 +156,10 @@ function remeasureEditorsInFrame(probeOnly) {
                 if (classes && classes.contains("xterm")) unmeasured++;
             }
 
-            const proxies = collect(':is(textarea,[contenteditable],[role="textbox"])[autocorrect="off"][spellcheck="false"]', root);
+            const proxies = collect(PROXY_SEL, root);
             for (let i = 0; i < proxies.length; i++) {
                 let inside = false;
-                try { inside = !!proxies[i].closest(ROOT_SEL); } catch {}
+                try { inside = Boolean(proxies[i].closest(ROOT_SEL)); } catch {}
                 if (!inside) unmeasured++;
             }
         }
@@ -201,7 +193,7 @@ async function remeasureTabFrame(tabId, frameId, probeOnly) {
             target,
             world: "MAIN",
             func: remeasureEditorsInFrame,
-            args: [!!probeOnly]
+            args: [Boolean(probeOnly), F.EDITOR_ROOTS.join(","), F.EDITOR_PROXY]
         });
         return results && results[0] && results[0].result ? results[0].result : null;
     }
@@ -215,7 +207,7 @@ chrome.runtime.onInstalled.addListener(async () => {
     await injectExistingTabs();
 });
 
-chrome.runtime.onStartup.addListener(() => migrate().then(refresh));
+chrome.runtime.onStartup.addListener(() => migrate().then(refresh).then(injectExistingTabs));
 
 if (chrome.fontSettings) {
     for (const event of ["onFontChanged", "onDefaultFontSizeChanged", "onDefaultFixedFontSizeChanged"]) {
@@ -226,8 +218,8 @@ if (chrome.fontSettings) {
 function setBadge(tabId, active) {
     if (tabId == null || !chrome.action) return;
     if (active) {
-        callQuiet(chrome.action.setBadgeBackgroundColor, { tabId, color: "#EBCB8B" });
-        callQuiet(chrome.action.setBadgeTextColor, { tabId, color: "#2E3440" });
+        callQuiet(chrome.action.setBadgeBackgroundColor, { tabId, color: BADGE_BG });
+        callQuiet(chrome.action.setBadgeTextColor, { tabId, color: BADGE_FG });
         callQuiet(chrome.action.setBadgeText, { tabId, text: "!" });
         callQuiet(chrome.action.setTitle, { tabId, title: "Respect My Eyes \u2014 Reload to apply font in editors" });
     }
@@ -345,7 +337,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     else if (msg.type === "rme:learn" && typeof msg.host === "string" && Array.isArray(msg.names)) {
         const host = verifiedLearnHost(msg.host, sender);
         if (!host) return;
-        learn(host, msg.names, tabId, !!msg.silent).then(() => safeReply(reply, true));
+        learn(host, msg.names, tabId, Boolean(msg.silent)).then(() => safeReply(reply, true));
         return true;
     }
     else if (msg.type === "rme:cacheFonts" && typeof msg.host === "string" && Array.isArray(msg.entries)) {
@@ -355,11 +347,22 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         return true;
     }
     else if (msg.type === "rme:remeasureEditors" && tabId != null) {
-        remeasureTabFrame(tabId, sender.frameId, !!msg.probeOnly).then(res => safeReply(reply, res), () => safeReply(reply, null));
+        remeasureTabFrame(tabId, sender.frameId, Boolean(msg.probeOnly)).then(res => safeReply(reply, res), () => safeReply(reply, null));
         return true;
     }
     else if (msg.type === "rme:refresh" && !(sender && sender.tab)) {
         refresh().then(res => safeReply(reply, res), () => safeReply(reply, null));
+        return true;
+    }
+    else if (msg.type === "rme:injectTab" && !(sender && sender.tab) && typeof msg.tabId === "number") {
+        const inject = tab => {
+            const url = tab && (tab.url || tab.pendingUrl);
+            return url && F.isInjectableUrl(url) ? injectTab(msg.tabId) : false;
+        };
+        const job = chrome.tabs && typeof chrome.tabs.get === "function"
+            ? chrome.tabs.get(msg.tabId).then(inject)
+            : injectTab(msg.tabId);
+        Promise.resolve(job).then(res => safeReply(reply, Boolean(res)), () => safeReply(reply, false));
         return true;
     }
 });

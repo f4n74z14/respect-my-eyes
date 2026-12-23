@@ -82,7 +82,7 @@
     // -----------------------------------------------------------------------------------------------------------------
 
     function renderBrowserStatus() {
-        const ok = !!(bf && bf.available);
+        const ok = Boolean(bf && bf.available);
 
         $("bfStatus").previousElementSibling.className = `dot ${ok ? "ok" : "warn"}`;
         $("bfStatus").textContent = ok
@@ -437,7 +437,12 @@
             for (const e of entries) e.isIntersecting ? visible.add(e.target.id) : visible.delete(e.target.id);
 
             const current = links.find(a => visible.has(a.hash.slice(1)));
-            for (const a of links) a.classList.toggle("active", a === current);
+            for (const a of links) {
+                const active = a === current;
+                a.classList.toggle("active", active);
+                if (active) a.setAttribute("aria-current", "location");
+                else a.removeAttribute("aria-current");
+            }
         }, { rootMargin: "-60px 0px -60% 0px" });
 
         for (const a of links) observer.observe(document.querySelector(a.hash));

@@ -27,28 +27,21 @@
         ["Motiva Sans", "sans"], ["Poppins", "sans"]
     ].map(([name, category]) => ({ name, category }));
 
+    const freshFonts = () => ({
+        sans: { mode: "browser", custom: "" },
+        serif: { mode: "browser", custom: "" },
+        mono: { mode: "browser", custom: "" }
+    });
+    const freshMono = () => ({ sizeMode: "browser", customSize: 13, scaleMode: "auto", customScale: 81.25, textarea: false });
+    const freshEditors = () => ({ protect: true, autoReload: false, selectors: [], offSites: [] });
+
     const DEFAULT_SETTINGS = {
         version: 4,
         enabled: true,
         excludedSites: [],
-        fonts: {
-            sans: { mode: "browser", custom: "" },
-            serif: { mode: "browser", custom: "" },
-            mono: { mode: "browser", custom: "" }
-        },
-        mono: {
-            sizeMode: "browser",    // browser | custom | off
-            customSize: 13,
-            scaleMode: "auto",      // auto | custom | off
-            customScale: 81.25,
-            textarea: false         // opt-in: many sites mirror their textareas
-        },
-        editors: {
-            protect: true,
-            autoReload: false,
-            selectors: [],
-            offSites: []
-        },
+        fonts: freshFonts(),
+        mono: freshMono(),
+        editors: freshEditors(),
         manualFonts: DEFAULT_MANUAL_FONTS,
         iconPatterns: []
     };
@@ -239,7 +232,7 @@
         if (fontProp) return true;
         const comma = value.lastIndexOf(",");
         const tail = (comma < 0 ? value : value.slice(comma + 1)).replace(IMP_SUFFIX, "");
-        return !!GENERIC_CAT[norm(tail)];
+        return Boolean(GENERIC_CAT[norm(tail)]);
     }
 
     // -----------------------------------------------------------------------------------------------------------------
@@ -347,18 +340,14 @@
     }
 
     function normalizeSettings(raw) {
-        const hasRaw = !!raw && typeof raw === "object";
+        const hasRaw = Boolean(raw) && typeof raw === "object";
         const s = {
             version: 4,
             enabled: !hasRaw || raw.enabled !== false,
             excludedSites: hasRaw && Array.isArray(raw.excludedSites) && raw.excludedSites.length ? cleanHostList(raw.excludedSites) : [],
-            fonts: {
-                sans: { mode: "browser", custom: "" },
-                serif: { mode: "browser", custom: "" },
-                mono: { mode: "browser", custom: "" }
-            },
-            mono: { sizeMode: "browser", customSize: 13, scaleMode: "auto", customScale: 81.25, textarea: false },
-            editors: { protect: true, autoReload: false, selectors: [], offSites: [] },
+            fonts: freshFonts(),
+            mono: freshMono(),
+            editors: freshEditors(),
             manualFonts: hasRaw && Array.isArray(raw.manualFonts)
                 ? cleanManual(raw.manualFonts)
                 : DEFAULT_MANUAL_FONTS.map(f => ({ name: f.name, category: f.category })),
@@ -402,9 +391,28 @@
         return s;
     }
 
+    function setHostExcluded(list, host, excluded) {
+        const h = cleanHost(host);
+        const source = Array.isArray(list) ? list : [];
+        if (!h) return source.slice();
+        const next = source.filter(x => h !== x && !h.endsWith("." + x));
+        if (excluded) next.push(h);
+        return next;
+    }
+
+    function isInjectableUrl(url) {
+        let u = url;
+        if (typeof url === "string") {
+            try { u = new URL(url); } catch { return false; }
+        }
+        if (!u || (u.protocol !== "http:" && u.protocol !== "https:")) return false;
+        if (u.hostname === "chromewebstore.google.com" || u.hostname === "microsoftedge.microsoft.com") return false;
+        return !(u.hostname === "chrome.google.com" && (u.pathname || "").startsWith("/webstore"));
+    }
+
     function isExcluded(hostname, list) {
         const h = String(hostname || "").toLowerCase();
-        return !!h && list.some(x => h === x || h.endsWith("." + x));
+        return Boolean(h) && list.some(x => h === x || h.endsWith("." + x));
     }
 
     function resolveFonts(settings, bf) {
@@ -485,7 +493,7 @@
         if ((s !== "normal" && s !== "italic") || (stretch !== "normal" && stretch !== "100%")) return false;
         if (w === "400" || w === "700" || w === "normal" || w === "bold") return true;
         const b = weightBounds(w);
-        return !!b && b[0] === b[1] && WEIGHTS.includes(b[0]);
+        return Boolean(b) && b[0] === b[1] && WEIGHTS.includes(b[0]);
     }
     const isStandardFace = d => isStdDesc(d.weight, d.style, d.stretch);
 
@@ -558,6 +566,16 @@
     const SITE_CACHE_LIMITS = { hosts: 200, names: 32 };
     const VALID_DESC_CHARS = /^[\d.\s]+$|^(normal|bold)$/;
 
+    function lruSet(map, host, value, limit) {
+        const next = { ...map };
+        delete next[host];                      // re-insert last to preserve insertion-order LRU
+        next[host] = value;
+
+        const keys = Object.keys(next);
+        for (let i = 0; i < keys.length - limit; i++) delete next[keys[i]];
+        return next;
+    }
+
     function addHints(hints, host, names) {
         host = cleanHostList([host])[0];
         if (!host) return null;
@@ -567,13 +585,7 @@
         const merged = cleanNameList([...current, ...(Array.isArray(names) ? names : [])]).slice(0, HINT_LIMITS.names);
         if (merged.length === current.length) return null;
 
-        const next = { ...safeHints };
-        delete next[host];                      // re-insert last to preserve insertion-order LRU
-        next[host] = merged;
-
-        const keys = Object.keys(next);
-        for (let i = 0; i < keys.length - HINT_LIMITS.hosts; i++) delete next[keys[i]];
-        return next;
+        return lruSet(safeHints, host, merged, HINT_LIMITS.hosts);
     }
 
     function cleanSiteFaces(list) {
@@ -613,13 +625,7 @@
         const merged = cleanSiteFaces([...current, ...(Array.isArray(entries) ? entries : [])]);
         if (merged.length === current.length) return null;
 
-        const next = { ...safeCache };
-        delete next[host];
-        next[host] = merged;
-
-        const keys = Object.keys(next);
-        for (let i = 0; i < keys.length - SITE_CACHE_LIMITS.hosts; i++) delete next[keys[i]];
-        return next;
+        return lruSet(safeCache, host, merged, SITE_CACHE_LIMITS.hosts);
     }
 
     let saveChain = null;
@@ -650,7 +656,7 @@
 
     root.RME = {
         KEYS, CATS, MANUAL_CATS, CAT_LABEL, DEFAULT_SETTINGS, EDITOR_PROXY, EDITOR_ROOTS,
-        normalizeSettings, resolveFonts, storage, isExcluded,
+        normalizeSettings, resolveFonts, storage, isExcluded, isInjectableUrl, setHostExcluded,
         addHints, HINT_LIMITS, cleanSiteFaces, addSiteFaces, SITE_CACHE_LIMITS,
         cleanFontName, cleanHostList, cleanSelectors, cleanNameList, cleanManual, parseFontLines,
         norm, cssQuote, isReservedFamily, buildMatchers, classifyName, splitFamilies, analyzeStack, looksLikeFontStack,

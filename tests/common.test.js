@@ -298,4 +298,19 @@ t("site font pre-declaration cache", () => {
     assert.ok(!("s0.test" in many) && "s202.test" in many);
 });
 
+t("URL injectability and host exclusion helpers", () => {
+    assert.strictEqual(F.isInjectableUrl("https://example.com/page"), true);
+    assert.strictEqual(F.isInjectableUrl("http://example.com"), true);
+    assert.strictEqual(F.isInjectableUrl("chrome://extensions/"), false);
+    assert.strictEqual(F.isInjectableUrl("file:///C:/page.html"), false);
+    assert.strictEqual(F.isInjectableUrl("https://chromewebstore.google.com/detail/x"), false);
+    assert.strictEqual(F.isInjectableUrl("https://chrome.google.com/webstore/detail/x"), false);
+    assert.strictEqual(F.isInjectableUrl("not a url"), false);
+    assert.strictEqual(F.isInjectableUrl(new URL("https://Site.TEST/x")), true);
+    assert.deepStrictEqual(F.setHostExcluded(["a.test", "site.test"], "site.test", false), ["a.test"]);
+    assert.deepStrictEqual(F.setHostExcluded(["a.test"], "sub.site.test", true), ["a.test", "sub.site.test"]);
+    assert.deepStrictEqual(F.setHostExcluded(["a.test", "site.test"], "sub.site.test", true), ["a.test", "sub.site.test"]);
+    assert.deepStrictEqual(F.setHostExcluded(null, "site.test", true), ["site.test"]);
+});
+
 console.log("common.test.js: " + n + " groups passed");

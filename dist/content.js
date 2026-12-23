@@ -26,7 +26,7 @@
     const SAFE_VAR_PROP = /^--[a-zA-Z0-9_-]{1,120}$/;
     const PRE_WS = /^(pre|break-spaces)/;
     const SKIP_SUBTREE = new Set(["svg", "script", "style", "noscript", "template", "head"]);
-    const isStyleLink = n => n && n.nodeName === "LINK" && (!!n.sheet || /\bstylesheet\b/i.test(n.rel || ""));
+    const isStyleLink = n => n && n.nodeName === "LINK" && (Boolean(n.sheet) || /\bstylesheet\b/i.test(n.rel || ""));
     const { CSSStyleRule: CStyle, CSSFontFaceRule: CFace, CSSImportRule: CImport, CSSKeyframesRule: CKey } = self;
 
     const LIMITS = {
@@ -52,6 +52,7 @@
         deletedFaces: [],               // { parent, family, cssText } saved before deleting page @font-face rules so disable/exclude/icon-restore reverts live
         prevManual: null,
         editorCanRemeasure: null,
+        lastEditorSig: "",
         hadEditors: false,
         pendingRemeasure: false,
         learnSettling: false,
@@ -94,6 +95,7 @@
         scanQueue: [],
         scanSeen: null,
         scanStreaming: false,
+        scanDelta: false,
         scanRules: 0,
         scanSheets: 0,
         hasUnreadable: false,
@@ -110,6 +112,7 @@
         winCount: 0,
         fontCount: -1,
         bodyCat: null,
+        bodyChecked: false,
         lastCssSig: "",
         lastReport: null,
         lastReportAt: 0
@@ -184,11 +187,11 @@
         return st.analysis.get(value);
     }
 
-    const overridable = a => !!a && isCat(a.cat) && !(a.pure && cfg.fonts[a.cat].source !== "custom");
+    const overridable = a => Boolean(a) && isCat(a.cat) && !(a.pure && cfg.fonts[a.cat].source !== "custom");
     const familyOf = cat => F.familyValue(cat, cfg.fonts);
     const wrap = css => cfg.protectSel ? `@scope (:root) to (${cfg.protectSel}){${css}}` : css;
-    const inEditor = el => !!cfg.protectSel && el.closest(cfg.protectSel) !== null;
-    const safeSelector = sel => !!sel && sel.length <= LIMITS.selectorLen && !/[{};@\\]/.test(sel);
+    const inEditor = el => Boolean(cfg.protectSel) && el.closest(cfg.protectSel) !== null;
+    const safeSelector = sel => Boolean(sel) && sel.length <= LIMITS.selectorLen && !/[{};@\\]/.test(sel);
 
     const hasCsm = typeof Element !== "undefined" && typeof Element.prototype.computedStyleMap === "function";
     function computedFamily(el) {
@@ -204,10 +207,14 @@
 
     let editorPresentCache = null;
     let editorRootsCache = null;
+    function resetEditorCaches() {
+        editorPresentCache = null;
+        editorRootsCache = null;
+    }
     function hasEditor() {
         if (page.lateNames.size > 0) return true;
         if (!cfg || !cfg.settings.editors.protect || !cfg.editorRootSel) return false;
-        if (editorPresentCache === null) editorPresentCache = !!document.querySelector(cfg.editorRootSel);
+        if (editorPresentCache === null) editorPresentCache = Boolean(document.querySelector(cfg.editorRootSel));
         if (editorPresentCache) page.hadEditors = true;
         return editorPresentCache;
     }
@@ -461,7 +468,10 @@
         st.scannedRoots.add(sr);
         enqueueLists(sr);
         const changed = stepScan(performance.now() + 4, false);
-        if (st.scanQueue.length) scheduleCssomStream();
+        if (st.scanQueue.length) {
+            st.scanDelta = st.scanDelta || changed;
+            scheduleCssomStream();
+        }
         return changed;
     }
 
@@ -636,6 +646,7 @@
     }
 
     function syncJsFaces() {
+        if (!st.syncJs) return;
         st.syncJs = false;
         const fonts = document.fonts;
         if (!st.jsFaces.size || typeof FontFace !== "function" || !fonts || typeof fonts.add !== "function") return;
@@ -722,9 +733,14 @@
         }
         for (let i = 0; i < st.vars.length; i++) out.push(st.vars[i]);
 
-        if (!st.bodyCat && document.body && !st.scanQueue.length && (document.readyState !== "loading" || !hasPendingSheets())) {
+        if (!st.bodyChecked && canLockBodyCat()) {
+            st.bodyChecked = true;
             const a = analyze(computedFamily(document.body));
-            if (a && isCat(a.cat)) st.bodyCat = a.cat;
+            if (a && isCat(a.cat)) {
+                const first = a.names.length ? a.names[0].lower : "";
+                const covered = a.firstGeneric || (first && (st.faces.has(first) || cfg.baseKeys.has(first) || cfg.chosenLower.has(first)));
+                if (!covered) st.bodyCat = a.cat;
+            }
         }
         if (st.bodyCat) out.push(`html,body{font-family:${familyOf(st.bodyCat)}!important}`);
         return out.join("\n");
@@ -824,9 +840,21 @@
         return true;
     }
 
-    function sampleElement(el, editorState, bypassCache = false) {
-        return claimSample(el, el.getAttribute("style") || "", bypassCache) &&
-            registerComputed(computedFamily(el), el, editorState);
+    function sampleElement(el, editorState, bypassCache = false, selector = null) {
+        if (!claimSample(el, el.getAttribute("style") || "", bypassCache)) return false;
+        const a = analyze(computedFamily(el));
+        if (!a) return false;
+        const defer = editorState === null ? (hasUnregisteredMono(a) && inEditor(el)) : editorState;
+        let added = registerNames(a, defer);
+        if (selector && !defer && overridable(a) && safeSelector(selector) && st.sel[a.cat].size < LIMITS.selPerCat &&
+            (a.cat === "mono" || !a.names.length || a.firstGeneric)) {
+            const safe = F.dropSweeps(selector);
+            if (safe && !st.sel[a.cat].has(safe)) {
+                st.sel[a.cat].add(safe);
+                added = true;
+            }
+        }
+        return added;
     }
 
     function clearRemeasureTimers() {
@@ -847,7 +875,7 @@
             done(valid);
         };
         try {
-            const ret = chrome.runtime.sendMessage({ type: "rme:remeasureEditors", probeOnly: !!probeOnly }, res => {
+            const ret = chrome.runtime.sendMessage({ type: "rme:remeasureEditors", probeOnly: Boolean(probeOnly) }, res => {
                 try { void chrome.runtime.lastError; } catch {}
                 finish(res);
             });
@@ -908,7 +936,7 @@
             page.learnSettleAgain = false;
             if (!cfg || cfg !== ownerCfg || st !== ownerSt) return;
 
-            const canLive = !!(res && res.remeasured > 0 && res.unmeasured === 0);
+            const canLive = Boolean(res && res.remeasured > 0 && res.unmeasured === 0);
             if (res) page.editorCanRemeasure = canLive;
             else if (page.editorCanRemeasure === null) page.editorCanRemeasure = false;
 
@@ -1011,7 +1039,7 @@
                     let joined = queue[pos.i];
                     for (let k = pos.i + 1; k < end; k++) joined += "," + queue[k];
                     let hit = true;
-                    try { hit = !!document.querySelector(joined); } catch {}
+                    try { hit = Boolean(document.querySelector(joined)); } catch {}
                     if (!hit) { pos.i = end; continue; }
                 }
                 pos.j = pos.i;
@@ -1024,7 +1052,7 @@
                 try {
                     const list = document.querySelectorAll(sel);
                     for (let k = 0, lim = Math.min(list.length, 16); k < lim && st.sampled.size < LIMITS.sampled; k++) {
-                        if (sampleElement(list[k], editorState, fresh)) pos.added = true;
+                        if (sampleElement(list[k], editorState, fresh, sel)) pos.added = true;
                     }
                 }
                 catch {}
@@ -1073,7 +1101,7 @@
 
         const chunk = () => {
             if (!cfg || st !== ownerSt) return;
-            editorPresentCache = editorRootsCache = null;
+            resetEditorCaches();
             const editorState = hasEditor() ? null : false;
             const sliceEnd = performance.now() + 8;
 
@@ -1194,11 +1222,11 @@
     }
 
     function canLockBodyCat() {
-        return !!document.body && !st.scanQueue.length && (document.readyState !== "loading" || !hasPendingSheets());
+        return Boolean(document.body) && document.readyState !== "loading" && !st.scanQueue.length && !hasPendingSheets();
     }
 
     function applyScanResults(changed, forceRebuild) {
-        editorPresentCache = editorRootsCache = null;
+        resetEditorCaches();
         if (forceRebuild && cfg.settings.mono.textarea) syncTextareaMirrors();
         if (changed || forceRebuild || st.syncJs) rebuild();
         if (changed && st.faceRules.length) deleteFontFaces();
@@ -1208,7 +1236,7 @@
 
     function finishCssomStream(ownerSt, scanDelta) {
         const faceDelta = readPageFaces();
-        applyScanResults(!!(scanDelta || faceDelta), !ownerSt.lastCssSig || (!ownerSt.bodyCat && canLockBodyCat()));
+        applyScanResults(Boolean(scanDelta || faceDelta), !ownerSt.lastCssSig || (!ownerSt.bodyChecked && canLockBodyCat()));
         const needFull = !ownerSt.sampledOnce || ownerSt.needsResample;
         if (needFull || ownerSt.pendingVarSels.size) sample(!needFull);
         else flushSiteFonts();
@@ -1221,16 +1249,15 @@
         nextFast(() => {
             if (!cfg || st !== ownerSt) return;
             ownerSt.scanStreaming = false;
-            editorPresentCache = editorRootsCache = null;
             const delta = stepScan(performance.now() + 12, true);
-            editorPresentCache = editorRootsCache = null;
-
+            ownerSt.scanDelta = ownerSt.scanDelta || delta;
             if (ownerSt.scanQueue.length) {
-                if (delta) applyScanResults(true, false);
                 scheduleCssomStream();
                 return;
             }
-            finishCssomStream(ownerSt, delta);
+            const changed = ownerSt.scanDelta;
+            ownerSt.scanDelta = false;
+            finishCssomStream(ownerSt, changed);
         });
     }
 
@@ -1238,16 +1265,24 @@
         if (!cfg) return;
         st.winCount++;
         if (st.scanStreaming) { enqueueLists(document); return; }
-        editorPresentCache = editorRootsCache = null;
+        resetEditorCaches();
         enqueueLists(document);
         const scanDelta = stepScan(performance.now() + 12, false);
-        const changed = scanDelta | readPageFaces();
-
-        applyScanResults(changed, !st.lastCssSig || (!st.bodyCat && canLockBodyCat()));
+        st.scanDelta = st.scanDelta || scanDelta;
         if (st.scanQueue.length) {
+            if (!st.lastCssSig) {
+                const first = st.scanDelta | readPageFaces();
+                st.scanDelta = false;
+                applyScanResults(first, true);
+            }
+            if (document.body) st.initialDone = true;
             scheduleCssomStream();
+            return;
         }
-        else if (changed || !st.sampledOnce || st.needsResample) {
+        const changed = st.scanDelta | readPageFaces();
+        st.scanDelta = false;
+        applyScanResults(changed, !st.lastCssSig || (!st.bodyChecked && canLockBodyCat()));
+        if (changed || !st.sampledOnce || st.needsResample) {
             sample(false);
         }
         else flushSiteFonts();
@@ -1258,7 +1293,7 @@
         if (page.listening) return;
         page.listening = true;
 
-        let obsRootsBound = !!(document.head && document.body);
+        let obsRootsBound = Boolean(document.head && document.body);
         const obs = new MutationObserver(muts => {
             const unlockedBody = !obsRootsBound && document.head && document.body;
             if (unlockedBody) {
@@ -1293,7 +1328,7 @@
                 obs.disconnect();
                 obs.observe(document.head, { childList: true });
                 if (document.body) obs.observe(document.body, { childList: true });
-                obsRootsBound = !!document.body;
+                obsRootsBound = Boolean(document.body);
             }
             schedule(0);
         };
@@ -1339,6 +1374,9 @@
         if (st) clearTimeout(st.timer);
         clearRemeasureTimers();
         page.pendingRemeasure = false;
+        page.lastEditorSig = "";
+        page.editorCanRemeasure = null;
+        resetEditorCaches();
         clearJsFaces();
         st = null;
         restoreDeletedFaces(() => true);
@@ -1352,10 +1390,12 @@
         clearJsFaces();
         if (st) clearTimeout(st.timer);
         clearRemeasureTimers();
+        resetEditorCaches();
         st = freshState();
 
         if (!settings.enabled) return turnOff("disabled");
         if (matchesHosts(settings.excludedSites)) return turnOff("excluded");
+        offReason = "";
         if (!settings.mono.textarea) clearTextareaMirrors();
 
         const { fonts, monoSize, monoScale } = F.resolveFonts(settings, bf);
@@ -1365,7 +1405,7 @@
         restoreDeletedFaces(e =>
             F.classifyName(e.family, matchers) === "icon" ||
             chosenLower.has(e.family) ||
-            (!!page.prevManual && page.prevManual.has(e.family) && !matchers.manual.has(e.family) && !F.classifyName(e.family, matchers))
+            (Boolean(page.prevManual) && page.prevManual.has(e.family) && !matchers.manual.has(e.family) && !F.classifyName(e.family, matchers))
         );
         page.prevManual = new Map(matchers.manual);
 
@@ -1419,7 +1459,10 @@
         if (!page.hadEditors && editorRootSel) {
             try { if (document.querySelector(editorRootSel)) page.hadEditors = true; } catch {}
         }
-        if (page.hadEditors) page.pendingRemeasure = true;
+        const editorSig = `${fonts.sans.name}|${fonts.serif.name}|${fonts.mono.name}|${monoSize}|${monoScale}|${protectSel}|${editorsOffSite ? 1 : 0}|${settings.editors.offSites.join(",")}`;
+        const editorChanged = Boolean(page.lastEditorSig) && page.lastEditorSig !== editorSig;
+        page.lastEditorSig = editorSig;
+        if (editorChanged && page.hadEditors) page.pendingRemeasure = true;
 
         cfg = {
             settings, fonts, monoSize, monoScale, chosenLower, hintNames, siteFaces, cachedCats, baseKeys, matchers,
@@ -1450,7 +1493,7 @@
             const name = describe(el);
             if (found.has(name)) found.get(name).count++; else found.set(name, { sample: name, count: 1 });
         };
-        const isMono = el => { const a = el && analyze(computedFamily(el)); return !!a && a.cat === "mono"; };
+        const isMono = el => { const a = el && analyze(computedFamily(el)); return Boolean(a) && a.cat === "mono"; };
 
         try {
             if (rootSel) document.querySelectorAll(rootSel).forEach(add);
@@ -1509,7 +1552,7 @@
     function buildReport(live = false) {
         const base = {
             host: location.hostname,
-            active: !!cfg,
+            active: Boolean(cfg),
             reason: offReason,
             unknown: [],
             deferred: [],
@@ -1526,7 +1569,7 @@
         const editors = findEditors();
         const rep = {
             ...base,
-            protect: !!cfg.protectSel,
+            protect: Boolean(cfg.protectSel),
             siteOff: cfg.settings.editors.protect && cfg.editorsOffSite,
             editors,
             deferred: [...page.lateNames.values()],
@@ -1542,7 +1585,7 @@
         F.storage.onChange(load);
         chrome.runtime.onMessage.addListener((msg, sender, reply) => {
             if (!msg || msg.type !== "rme:report" || window !== window.top) return;
-            const live = !!msg.live;
+            const live = Boolean(msg.live);
             const rep = buildReport(live);
             if (!live && rep.active && rep.editors.length && page.editorCanRemeasure === null && !page.learnSettling) {
                 let done = false;

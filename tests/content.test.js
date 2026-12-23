@@ -160,7 +160,8 @@ const BF = { available: true, standard: "Times New Roman", serif: "Georgia", san
   assert.ok(!/mce-container|mce-ico/.test(site), "page rules like .mce-container * never clobber descendants that have their own icon font");
   assert.ok(/(^|[}{,\n])\.sys[,{]/.test(site) && !/\.sweep/.test(site), "generic stacks are mirrored, but never as a sweep over every descendant");
   assert.ok(!/(^|,)\*[,{]/.test(site) && !site.includes(":first"), "universal selector and @page skipped");
-  assert.ok(/html,body\{font-family:"Verdana", sans-serif!important\}/.test(site), "html/body follows detected category");
+  assert.ok(site.includes('@font-face{font-family:"Segoe UI"') && site.includes('local("Verdana")'), "body stack fonts are replaced via @font-face");
+  assert.ok(!site.includes('html,body{font-family:"Verdana"'), "body stack already covered by face replacement avoids a redundant html,body override");
   assert.ok(!/Brand Face/.test(site), "unknown face without fallback is not guessed");
 
   const styleEl = env.w.document.getElementById("s");
@@ -731,7 +732,7 @@ const BF = { available: true, standard: "Times New Roman", serif: "Georgia", san
       const origGcs = w.getComputedStyle.bind(w);
       w.getComputedStyle = el => el === w.document.body && pendingReady === "loading"
         ? { fontFamily: '"Times New Roman"' }
-        : origGcs(el);
+        : el === w.document.body ? { fontFamily: "sans-serif" } : origGcs(el);
     }
   });
   await wait(120);
@@ -746,8 +747,31 @@ const BF = { available: true, standard: "Times New Roman", serif: "Georgia", san
   pendingReady = "interactive";
   extLink.dispatchEvent(new pendLinkEnv.w.Event("load", { bubbles: false }));
   await wait(120);
-  pendingReady = "complete";
   assert.ok(pendLinkEnv.sheets()[1].includes('html,body{font-family:"Verdana", sans-serif!important}'), "empty-href placeholder links do not block bodyCat lock once real stylesheets finish");
+  pendingReady = "complete";
+
+  // Late JS-injected site CSS before load must not leave bodyCat permanently locked to the browser default serif (fontpair.design case)
+  let lateReady = "loading";
+  const lateStyleEnv = setup({
+    settings: undefined,
+    bf: BF,
+    beforeEval: w => {
+      Object.defineProperty(w.document, "readyState", { get: () => lateReady, configurable: true });
+      const origGcs = w.getComputedStyle.bind(w);
+      w.getComputedStyle = el => el === w.document.body && lateReady === "loading"
+        ? { fontFamily: '"Times New Roman"' }
+        : el === w.document.body ? { fontFamily: "sans-serif" } : origGcs(el);
+    }
+  });
+  await wait(120);
+  assert.ok(!lateStyleEnv.sheets()[1].includes('html,body{font-family:"Times New Roman"'), "default serif body is not locked during loading");
+  const lateSiteStyle = lateStyleEnv.w.document.createElement("style");
+  lateSiteStyle.textContent = "body { font-family: Geist, sans-serif; }";
+  lateStyleEnv.w.document.head.appendChild(lateSiteStyle);
+  lateReady = "interactive";
+  lateStyleEnv.w.document.dispatchEvent(new lateStyleEnv.w.Event("DOMContentLoaded"));
+  await wait(200);
+  assert.ok(lateStyleEnv.sheets()[1].includes('html,body{font-family:"Verdana", sans-serif!important}'), "bodyCat resolves after site CSS and DOMContentLoaded");
 
   // Direct <style> added inside <body> is observed incrementally, and SPA navigatesuccess resamples newly rendered elements
   const bodyStyle = pendLinkEnv.w.document.createElement("style");
@@ -848,6 +872,20 @@ const BF = { available: true, standard: "Times New Roman", serif: "Georgia", san
   edOffEnv.listeners.forEach(fn => fn({ rmeSettings: {} }, "local"));
   await wait(300);
   assert.ok(edOffEnv.sheets()[1].includes('font-family:"Editor Only Mono"'), "turning editor protection off applies deferred font live without reload");
+
+  // --- 23. Variable-resolved generic/system-ui stacks are mirrored to the chosen font ---
+  const varGenEnv = setup({ settings: undefined, bf: BF });
+  const vgHeading = varGenEnv.w.document.createElement("h2");
+  vgHeading.className = "sys-var";
+  vgHeading.textContent = "Heading";
+  varGenEnv.w.document.body.appendChild(vgHeading);
+  const origVgGcs = varGenEnv.w.getComputedStyle.bind(varGenEnv.w);
+  varGenEnv.w.getComputedStyle = el => el === vgHeading ? { fontFamily: "system-ui, ui-sans-serif, sans-serif" } : origVgGcs(el);
+  const vgStyle = varGenEnv.w.document.createElement("style");
+  vgStyle.textContent = ".sys-var { font-family: var(--sys-stack); }";
+  varGenEnv.w.document.head.appendChild(vgStyle);
+  await wait(400);
+  assert.ok(varGenEnv.sheets()[1].includes('.sys-var{font-family:"Verdana", sans-serif!important}'), "var-resolved system-ui stack is forced to the chosen sans font");
 
   console.log("content.test.js: all checks passed");
 })().catch(e => { console.error(e); process.exit(1); });

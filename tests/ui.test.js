@@ -42,6 +42,11 @@ async function page(file, { report, tabState, url = "https://site.test/", bf = B
     runtime: {
       sendMessage: async m => {
         if (m && m.type === "rme:tabState") return (typeof tabState === "function" ? tabState(m) : tabState) || { learned: [], hosts: [] };
+        if (m && m.type === "rme:injectTab") {
+          if (!scripting) return false;
+          await scripting.executeScript({ target: { tabId: m.tabId, allFrames: true }, files: ["common.js", "content.js"] });
+          return true;
+        }
         return bf;
       },
       getURL: p => "chrome-extension://x/" + p,
@@ -198,6 +203,7 @@ const fonts = s => JSON.parse(JSON.stringify(s.rmeSettings.manualFonts));
   assert.ok(p.$("editors").textContent.includes("div#editor.monaco-editor.vs-dark"), "the element is named");
   assert.ok(p.$("editors").textContent.includes("\u00d73"), "with a count");
   assert.ok(p.$("editors").textContent.includes("Remembered"), "late editor font is remembered automatically");
+  assert.ok(p.$("options").classList.contains("tonal") && p.$("options").querySelector("svg"), "popup footer action is a tonal button with icon");
   assert.strictEqual(p.$("banner").hidden, false, "which needs a reload");
   assert.strictEqual(p.$("edSwitch").checked, true);
   assert.strictEqual(p.$("edAutoReload").checked, false);
@@ -219,6 +225,12 @@ const fonts = s => JSON.parse(JSON.stringify(s.rmeSettings.manualFonts));
 
   // classify an unknown font: choose Mono, Add
   const card = p.$("unknown").children[0];
+  const gothamSeg = card.querySelector(".seg");
+  assert.strictEqual([...gothamSeg.children].filter(b => b.tabIndex === 0).length, 1, "segmented buttons use roving tabindex");
+  const firstSeg = gothamSeg.children[0];
+  firstSeg.focus();
+  firstSeg.dispatchEvent(new p.w.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+  assert.strictEqual(gothamSeg.children[1].getAttribute("aria-checked"), "true", "arrow key moves selection in segmented control");
   card.querySelector(".seg").children[2].click();
   card.querySelector("button.primary").click(); await wait(300);
   assert.deepStrictEqual(fonts(p.store).slice(-1)[0], { name: "Gotham", category: "mono" });
@@ -231,6 +243,8 @@ const fonts = s => JSON.parse(JSON.stringify(s.rmeSettings.manualFonts));
   assert.ok(p.$("siteHint").textContent.includes("Paused"));
   p.$("enabled").checked = false; p.ev("change", p.$("enabled")); await wait(50);
   assert.ok(p.$("app").classList.contains("off"));
+  assert.strictEqual(p.$("enabledState").textContent, "Off", "popup shows the global off state");
+  assert.strictEqual(p.$("app").inert, true, "disabled popup content is inert");
 
   // the popup uses the fonts too, and its reload banner stays clickable when everything is switched off
   assert.ok(p.d.documentElement.style.getPropertyValue("--font-ui").includes('"Verdana"'), "popup uses the browser's sans font");
@@ -350,9 +364,18 @@ const fonts = s => JSON.parse(JSON.stringify(s.rmeSettings.manualFonts));
   assert.strictEqual(p.d.querySelector("footer").closest("#app"), null, "footer sits outside scrollable #app");
   assert.ok(/#app\s*\{[^}]*overflow-y:\s*auto/.test(cssPopup) && /footer\s*\{[^}]*flex:\s*none/.test(cssPopup), "popup scrolls #app while pinning Settings footer");
 
-  // UI.md motion & reduced motion: symmetric open/close transitions and zero-delay reduced motion
+  // UI.md motion & reduced motion: symmetric open/close transitions, MD3 Expressive spring and type tokens, and zero-delay reduced motion
   assert.ok(/@starting-style/.test(cssUi) && /allow-discrete/.test(cssUi), "dialog and banner animate both open and close cleanly");
-  assert.ok(/\.fade\s*\{[^}]*visibility\s+0s\s+0s/.test(cssUi) && /\.fade\.hide\s*\{[^}]*visibility\s+0s\s+var\(--fast\)/.test(cssUi), ".fade only delays visibility on close, not open");
+  assert.ok(/--spatial-fast-ease:\s*linear\(/.test(cssUi) && /--effects-fast-ease:\s*linear\(/.test(cssUi), "ui.css defines linear() spring-sampled MD3 Expressive spatial and effects tokens");
+  assert.ok(/--radius-pill:\s*24px/.test(cssUi) && /--state-hover:\s*8%/.test(cssUi), "ui.css defines morph-safe pill shape and state-layer tokens");
+  assert.ok(/--md-sys-typescale-headline-small-size:\s*24px/.test(cssUi) && /--md-sys-typescale-label-large-emphasized-weight:\s*700/.test(cssUi), "ui.css defines MD3 Expressive typography roles");
+  assert.ok(/--md-surface:\s*color-mix/.test(cssUi) && /--md-primary:\s*color-mix/.test(cssUi) && /--md-on-surface:\s*var\(--nord0\)/.test(cssUi), "ui.css maps Nord onto MD3 color roles");
+  assert.ok(/--radius-xl:\s*28px/.test(cssUi) && /dialog\s*\{[^}]*border-radius:\s*var\(--radius-xl\)/.test(cssUi), "dialog uses MD3 extra-large shape token");
+  assert.ok(/\.switch\s*\{[^}]*width:\s*52px;\s*height:\s*32px/.test(cssUi) && /\.switch input:checked \+ span::after\s*\{[^}]*width:\s*24px;\s*height:\s*24px/.test(cssUi), "switch uses MD3 52x32 track and 24px checked handle");
+  assert.ok(/button:active\s*\{[^}]*border-radius:\s*var\(--radius-sm\)/.test(cssUi), "buttons morph shape on press");
+  assert.ok(/\.seg button\[aria-checked=true\]:active\s*\{[^}]*border-radius:\s*var\(--radius-sm\)/.test(cssUi), "selected segment buttons morph on press");
+  assert.ok(cssUi.indexOf(".seg button[aria-checked=true]:active") > cssUi.indexOf(".seg button[aria-checked=true] {"), "selected segment active morph wins over resting selected shape");
+  assert.ok(/\.fade\s*\{[^}]*visibility\s+0s\s+0s/.test(cssUi) && /\.fade\.hide\s*\{[^}]*visibility\s+0s\s+var\(--effects-fast-dur\)/.test(cssUi), ".fade only delays visibility on close, not open");
   assert.ok(/prefers-reduced-motion:\s*reduce[\s\S]*transition-delay:\s*0s\s*!important/.test(cssUi), "reduced motion zeroes transition and animation delays");
   p.w.matchMedia = q => ({ matches: /prefers-reduced-motion:\s*reduce/.test(q) });
   assert.strictEqual(p.w.RME.ui.animDelay(160), 0, "animDelay skips exit timers when reduced motion is preferred");
@@ -463,10 +486,18 @@ const fonts = s => JSON.parse(JSON.stringify(s.rmeSettings.manualFonts));
       unknown: []
     })
   });
-  assert.strictEqual(clearBannerP.$("banner").hidden, false, "initially shows deferred-editor reload banner");
+  assert.strictEqual(clearBannerP.$("banner").hidden, true, "live-remeasurable deferred fonts do not ask for a reload");
   latePending = false;
   await wait(1350);
-  assert.strictEqual(clearBannerP.$("banner").hidden, true, "clears stale deferred reload banner once live report settles");
+  assert.strictEqual(clearBannerP.$("banner").hidden, true, "banner stays hidden once live remeasure settles");
+  // Unmeasurable deferred fonts still surface the reload fallback
+  const stuckBannerP = await page("popup.html", {
+    report: {
+      host: "stuck.test", active: true, reason: "", protect: true, siteOff: false, canLiveRemeasure: false,
+      deferred: ["Stuck Mono"], editors: [{ sample: "div.xterm", count: 1 }], unknown: []
+    }
+  });
+  assert.strictEqual(stuckBannerP.$("banner").hidden, false, "unmeasurable deferred fonts keep the reload fallback banner");
 
   console.log("ui.test.js: all checks passed");
 } finally {

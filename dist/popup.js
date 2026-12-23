@@ -5,9 +5,12 @@
     const { $, el, segmented, bindSwitch, toast, applyFonts, refreshBrowserFonts, animDelay } = F.ui;
 
     const SITE_CATS = [["sans", "Sans"], ["serif", "Serif"], ["mono", "Mono"], ["ignore", "Icon"]];
-    const BROWSER_STORES = new Set(["chromewebstore.google.com", "microsoftedge.microsoft.com"]);
     const UNKNOWN_PREVIEW = 4, UNKNOWN_FILTER_FROM = 6, MAX_UNKNOWN = 30, MAX_LIVE_ADDS = 30, LIVE_POLL_MS = 1200;
     const REPORT_MSG = { type: "rme:report" }, REPORT_LIVE_MSG = { type: "rme:report", live: true }, FRAME_ZERO = { frameId: 0 };
+    const RELOAD_EDITORS = "Reload once to use your font in editors.";
+    const RELOAD_START = "Reload this page to start.";
+    const RELOAD_PROTECT = "Reload to protect editors.";
+    const RELOAD_CHANGE = "Reload to apply change.";
 
     let settings, bf, tab, tabStateMsg = null, host = "", report = null, baseBanner = "", lastTabLearned = [];
     let unknownList = [], unknownExpanded = false, unknownInitialized = false, liveAddedCount = 0;
@@ -15,11 +18,7 @@
     const unknownCards = new Map(), unknownByKey = new Map(), manualKeys = new Set();
 
     const save = () => F.storage.save(settings);
-    const setSiteFlag = (list, active) => {
-        const next = list.filter(x => host !== x && !host.endsWith(`.${x}`));
-        if (!active) next.push(host);
-        return next;
-    };
+    const setSiteFlag = (list, active) => F.setHostExcluded(list, host, !active);
 
     function needsReload(text = "Reload to apply changes.", persist = false) {
         if (persist) baseBanner = text;
@@ -39,11 +38,17 @@
 
     const sourceLabel = { browser: "Browser", custom: "Custom", default: "Default" };
 
+    function syncEnabled(on) {
+        $("app").classList.toggle("off", !on);
+        $("app").inert = !on;
+        $("enabledState").textContent = on ? "On" : "Off";
+    }
+
     function renderFonts() {
         const { fonts } = F.resolveFonts(settings, bf);
 
         $("fonts").replaceChildren(...F.CATS.map(cat => {
-            const face = el("span", "face", fonts[cat].name);
+            const face = el("span", "face", fonts[cat].name, { title: fonts[cat].name });
             face.style.fontFamily = F.familyValue(cat, fonts);
 
             const item = el("button", "font-item", null, { type: "button", title: "Change in settings", onclick: () => openSettings("#fonts") });
@@ -55,7 +60,7 @@
     // The switch only makes sense where the extension actually runs: not on browser pages or web stores, and not while
     // it is off. An excluded site keeps it, so it can be turned back on.
     function renderSite() {
-        const show = !!(report && host && (report.active || report.reason === "excluded"));
+        const show = Boolean(report && host && (report.active || report.reason === "excluded"));
         const on = show && !F.isExcluded(host, settings.excludedSites);
         const sig = `${show}|${host}|${on}`;
         if (sig === lastSiteSig) return;
@@ -225,16 +230,16 @@
     // Code editors found on the page, named by element, with one switch for the whole site. Monospace fonts they were
     // already using stay untouched until the next load (they are remembered automatically).
     function renderEditors(tabLearned = []) {
-        const active = !!(report && report.active);
+        const active = Boolean(report && report.active);
         const rawEditors = active && Array.isArray(report.editors) ? report.editors : null;
         const rawDeferred = active && Array.isArray(report.deferred) ? report.deferred : null;
-        const siteOff = !!(active && report.siteOff);
+        const siteOff = Boolean(active && report.siteOff);
         if (!(rawEditors && rawEditors.length) && !(rawDeferred && rawDeferred.length) && !tabLearned.length && !siteOff) {
             if (lastEditorsSig !== "hidden") {
                 lastEditorsSig = "hidden";
                 $("editorsBox").hidden = true;
             }
-            if (baseBanner === "Reload once to use your font in editors.") {
+            if (baseBanner === RELOAD_EDITORS) {
                 baseBanner = "";
                 restoreBanner();
             }
@@ -242,11 +247,13 @@
         }
 
         const editors = rawEditors ? rawEditors.slice(0, 6) : [];
-        const late = (rawDeferred && rawDeferred.length) || tabLearned.length
-            ? F.cleanNameList([...(rawDeferred || []), ...tabLearned]).slice(0, 24)
+        const learned = Array.isArray(tabLearned) ? tabLearned : [];
+        const late = (rawDeferred && rawDeferred.length) || learned.length
+            ? F.cleanNameList([...(rawDeferred || []), ...learned]).slice(0, 24)
             : [];
         const protectOn = settings.editors.protect;
         const autoReload = settings.editors.autoReload;
+        const canLive = Boolean(report && report.canLiveRemeasure === true);
 
         const sig = `${protectOn}|${autoReload}|${siteOff}|${editors.map(e => `${e.sample}:${e.count}`).join(",")}|${late.join(",")}`;
         if (sig === lastEditorsSig) return;
@@ -259,7 +266,7 @@
             settings.editors.offSites = setSiteFlag(settings.editors.offSites, protect);
             await save();
             if (report && report.editors && report.editors.length && report.canLiveRemeasure !== true) {
-                needsReload(protect ? "Reload to protect editors." : "Reload to apply change.", true);
+                needsReload(protect ? RELOAD_PROTECT : RELOAD_CHANGE, true);
             }
             else restoreBanner();
         });
@@ -286,44 +293,46 @@
             ...late.map(name => row(text(el("div", "name", name, { title: name })), [el("span", "badge browser", "Remembered")]))
         );
 
-        if (late.length && !hadLate) needsReload("Reload once to use your font in editors.", true);
-        else if (!late.length && baseBanner === "Reload once to use your font in editors.") {
+        const deferredNeedsReload = Boolean(rawDeferred && rawDeferred.length) && !canLive;
+        const learnedNeedsReload = learned.length > 0;
+        if ((deferredNeedsReload || learnedNeedsReload) && !hadLate) needsReload(RELOAD_EDITORS, true);
+        else if (baseBanner === RELOAD_EDITORS && (!late.length || (canLive && !learnedNeedsReload))) {
             baseBanner = "";
             restoreBanner();
         }
     }
 
-    const isInjectableWebUrl = url => !!url && /^https?:$/.test(url.protocol) && !BROWSER_STORES.has(url.hostname) &&
-        !(url.hostname === "chrome.google.com" && url.pathname.startsWith("/webstore"));
-
-    async function tryInjectActiveTab(targetTab) {
-        if (!targetTab || targetTab.id == null || !chrome.scripting || !chrome.scripting.executeScript) return false;
+    async function injectActiveTab(targetTab) {
+        if (!targetTab || targetTab.id == null) return false;
         let url = null;
         try { url = new URL(targetTab.url || targetTab.pendingUrl || ""); } catch { return false; }
-        if (!isInjectableWebUrl(url)) return false;
+        if (!F.isInjectableUrl(url)) return false;
+        try { return (await F.ui.send({ type: "rme:injectTab", tabId: targetTab.id })) === true; }
+        catch { return false; }
+    }
 
-        try {
-            await chrome.scripting.executeScript({ target: { tabId: targetTab.id, allFrames: true }, files: ["common.js", "content.js"] });
-            return true;
-        }
-        catch {
-            try {
-                await chrome.scripting.executeScript({ target: { tabId: targetTab.id }, files: ["common.js", "content.js"] });
-                return true;
-            }
-            catch { return false; }
+    async function fetchTabInfoRetry(maxWait = 700) {
+        const started = Date.now();
+        let delay = 30;
+        for (;;) {
+            const info = await fetchTabInfo(false).catch(() => ({ rep: null, state: null }));
+            if (info.rep) return info;
+            const left = maxWait - (Date.now() - started);
+            if (left <= 0) return info;
+            await new Promise(r => setTimeout(r, Math.min(delay, left)));
+            delay = Math.min(160, Math.round(delay * 1.5));
         }
     }
 
     // Where the extension cannot run, and what to tell the user
     function explainNoReport(url) {
-        const web = isInjectableWebUrl(url);
+        const web = Boolean(url) && F.isInjectableUrl(url);
 
         $("note").hidden = false;
 
         if (web) {      // a tab that could not be scripted cleanly
             $("note").textContent = "Extension not running yet \u2014 fonts replace after reload.";
-            needsReload("Reload this page to start.", true);
+            needsReload(RELOAD_START, true);
         }
         else $("note").textContent = "Browser pages and the Web Store can't be changed.";
 
@@ -349,12 +358,12 @@
 
             if (rep) {
                 const hadNoReport = !report;
-                const hostChanged = !!(host && rep.host && rep.host !== host);
+                const hostChanged = Boolean(host && rep.host && rep.host !== host);
                 report = rep;
 
                 if (hadNoReport || hostChanged) {
                     $("note").hidden = true;
-                    if (hadNoReport && baseBanner === "Reload this page to start.") {
+                    if (hadNoReport && baseBanner === RELOAD_START) {
                         baseBanner = "";
                         restoreBanner();
                     }
@@ -415,10 +424,10 @@
         bindSwitch("enabled", settings.enabled, async on => {
             settings.enabled = on;
             await save();
-            $("app").classList.toggle("off", !on);
+            syncEnabled(on);
             restoreBanner();
         });
-        $("app").classList.toggle("off", !settings.enabled);
+        syncEnabled(settings.enabled);
         $("options").onclick = () => openSettings();
         $("unknownFilter").oninput = drawUnknown;
         $("unknownMore").onclick = () => { unknownExpanded = !unknownExpanded; drawUnknown(); };
@@ -452,18 +461,10 @@
         }
         catch { report = null; }
 
-        if (!report && tab && await tryInjectActiveTab(tab)) {
-            await new Promise(r => setTimeout(r, 80));
-            try {
-                let { rep, state } = await fetchTabInfo(false);
-                if (!rep) {
-                    await new Promise(r => setTimeout(r, 120));
-                    ({ rep, state } = await fetchTabInfo(false));
-                }
-                report = rep;
-                if (state && Array.isArray(state.learned)) lastTabLearned = state.learned;
-            }
-            catch { report = null; }
+        if (!report && tab && await injectActiveTab(tab)) {
+            let state = null;
+            ({ rep: report, state } = await fetchTabInfoRetry(700));
+            if (state && Array.isArray(state.learned)) lastTabLearned = state.learned;
         }
 
         if (report) host = report.host;
@@ -487,7 +488,7 @@
             applyFonts(settings, bf);
             renderFonts();
             $("enabled").checked = settings.enabled;
-            $("app").classList.toggle("off", !settings.enabled);
+            syncEnabled(settings.enabled);
 
             const before = unknownList.length;
             unknownList = unknownList.filter(f => {

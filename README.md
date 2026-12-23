@@ -71,10 +71,10 @@ Turn the extension off for that site with the popup's site switch, or add the si
 Your browser may not expose them to extensions. Press *Re-read* under *Settings > Fonts*, or choose *Custom* and type the font name.
 
 **Nothing happens on a page.**
-Extensions cannot run on browser pages or web stores. Pre-existing tabs are injected automatically on install or when opening the popup (pages in restricted contexts may still need a reload).
+Extensions cannot run on browser pages or web stores. Pre-existing tabs are injected automatically on install, on browser startup, and when opening the popup (pages in restricted contexts may still need a reload).
 
 **A change did not apply.**
-Changes apply live—including disabling the extension, pausing a site, restoring an icon font, and re-measuring supported editors. Only deferred Visit-1 editors (`xterm.js`, closure-bundled Monaco, or strict CSP frames) require a reload.
+Changes apply live—including disabling the extension, pausing a site, restoring an icon font, switching custom fonts, and re-measuring supported editors. Only deferred Visit-1 editors (`xterm.js`, closure-bundled Monaco, or strict CSP frames) require a reload.
 
 ## Limitations
 

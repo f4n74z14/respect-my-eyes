@@ -9,7 +9,10 @@
 <body>
 <header>
     <div class="brand"><img src="icon-32.png" alt=""><strong>Respect My Eyes</strong></div>
-    <label class="switch" title="Turn the extension on or off"><input type="checkbox" id="enabled" aria-label="Enabled"><span></span></label>
+    <div class="header-right">
+        <span id="enabledState" class="header-state" aria-hidden="true">On</span>
+        <label class="switch" title="Turn the extension on or off"><input type="checkbox" id="enabled" aria-label="Enabled"><span></span></label>
+    </div>
 </header>
 
 <div id="banner" class="banner" hidden><span id="bannerText">Reload to apply changes.</span><button id="reload" class="primary sm">Reload</button></div>
@@ -35,7 +38,7 @@
         </div>
         <input type="search" id="unknownFilter" class="filter-sm" placeholder="Filter fonts" aria-label="Filter unclassified fonts" hidden>
         <div id="unknown"></div>
-        <button type="button" id="unknownMore" class="more-btn" hidden></button>
+        <button type="button" id="unknownMore" class="more-btn tonal" hidden></button>
     </section>
     <section id="editorsBox" hidden>
         <h2>Code editors</h2>
@@ -54,7 +57,10 @@
 </div>
 
 <footer>
-    <button id="options" class="ghost">Settings</button>
+    <button id="options" class="tonal">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-6h2V5h4V3h-4V1h-2v6z"/></svg>
+        Settings
+    </button>
 </footer>
 <div id="toasts"></div>
 <script src="common.js"></script>

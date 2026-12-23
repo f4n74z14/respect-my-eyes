@@ -13,7 +13,7 @@
         const node = document.createElement(tag);
 
         if (cls) node.className = cls;
-        if (text !== undefined && text !== null) node.textContent = text;
+        if (text != null) node.textContent = text;
 
         if (attrs) {
             for (const [key, value] of Object.entries(attrs)) {
@@ -35,17 +35,44 @@
         return node;
     }
 
-    // Segmented control: buttons with role=radio inside `box`
+    // Segmented control: buttons with role=radio inside `box` (roving tabindex + arrow keys)
     function segmented(box, options, value, onChange) {
-        box.replaceChildren(...options.map(([v, label]) => el("button", "", label, {
-            type: "button",
-            role: "radio",
-            "aria-checked": String(v === value),
-            onclick(e) {
-                for (const b of box.children) b.setAttribute("aria-checked", String(b === e.currentTarget));
-                onChange(v);
+        const valueOf = new Map();
+        const buttons = options.map(([v, label]) => {
+            const button = el("button", "", label, {
+                type: "button",
+                role: "radio",
+                onclick(e) { pick(e.currentTarget); },
+                onkeydown(e) {
+                    const index = buttons.indexOf(e.currentTarget);
+                    const step = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1
+                        : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
+                    const next = step ? buttons[(index + step + buttons.length) % buttons.length]
+                        : e.key === "Home" ? buttons[0] : e.key === "End" ? buttons[buttons.length - 1] : null;
+                    if (!next) return;
+                    e.preventDefault();
+                    next.focus();
+                    pick(next);
+                }
+            });
+            valueOf.set(button, v);
+            return button;
+        });
+
+        function pick(button) {
+            for (const b of buttons) {
+                const on = b === button;
+                b.setAttribute("aria-checked", String(on));
+                b.tabIndex = on ? 0 : -1;
             }
-        })));
+            onChange(valueOf.get(button));
+        }
+
+        for (const b of buttons) b.setAttribute("aria-checked", "false");
+        const checked = buttons.find(b => valueOf.get(b) === value) || buttons[0];
+        if (checked) checked.setAttribute("aria-checked", "true");
+        for (const b of buttons) b.tabIndex = b === checked ? 0 : -1;
+        box.replaceChildren(...buttons);
     }
 
     const bindSwitch = (id, value, onChange) => {
@@ -71,21 +98,45 @@
     function toast(message, undo) {
         const box = $("toasts");
         const node = el("div", "toast", null, { role: "status" });
-        const close = () => {
+        let timer = 0, closed = false, paused = false, deadline = 0, remaining = undo ? 8000 : 2600;
+
+        function schedule() {
+            deadline = Date.now() + remaining;
+            clearTimeout(timer);
+            timer = setTimeout(close, remaining);
+        }
+        function pause() {
+            if (closed || paused) return;
+            paused = true;
+            clearTimeout(timer);
+            remaining = Math.max(0, deadline - Date.now());
+        }
+        function resume() {
+            if (closed || !paused) return;
+            paused = false;
+            if (!remaining) { close(); return; }
+            schedule();
+        }
+        function close() {
+            if (closed) return;
+            closed = true;
             clearTimeout(timer);
             const delay = animDelay(160);
             if (!delay) { node.remove(); return; }
             node.classList.add("out");
             setTimeout(() => node.remove(), delay);
-        };
+        }
 
         node.append(el("span", "", message));
         if (undo) node.append(el("button", "", "Undo", { type: "button", onclick: () => { undo(); close(); } }));
+        node.addEventListener("mouseenter", pause);
+        node.addEventListener("mouseleave", resume);
+        node.addEventListener("focusin", pause);
+        node.addEventListener("focusout", resume);
 
         while (box.children.length >= 3) box.firstChild.remove();
         box.append(node);
-
-        const timer = setTimeout(close, undo ? 8000 : 2600);
+        schedule();
     }
 
     let uiSheet = null, uiStyleEl = null, lastUiCss = "";

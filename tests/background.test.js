@@ -26,6 +26,7 @@ const ctx = {
     },
     tabs: {
       query: async () => mockOpenTabs,
+      get: async tabId => mockOpenTabs.find(t => t.id === tabId) || { id: tabId },
       reload: async tabId => reloads.push(tabId),
       onRemoved: { addListener() {} },
       onUpdated: { addListener() {} }
@@ -133,6 +134,15 @@ vm.runInContext(fs.readFileSync(path.join(__dirname, "../dist/background.js"), "
   // 6. onInstalled injects already-open HTTP(S) tabs while skipping browser pages and Web Store
   assert.strictEqual(injectedScripts.filter(s => s.files && s.target.tabId === 101).length, 1, "injects pre-existing web tab on install");
   assert.ok(!injectedScripts.some(s => s.target.tabId === 102 || s.target.tabId === 103), "skips chrome:// and Chrome Web Store tabs");
+  // Popup asks the service worker to inject an existing tab; content scripts cannot
+  let injectReply = "unset";
+  await new Promise(r => onMessage({ type: "rme:injectTab", tabId: 101 }, {}, res => { injectReply = res; r(); }));
+  assert.strictEqual(injectReply, true, "extension page can request active-tab injection through the service worker");
+  assert.ok(injectedScripts.filter(s => s.files && s.target.tabId === 101).length >= 2, "service worker injects common.js and content.js for the request");
+  assert.strictEqual(onMessage({ type: "rme:injectTab", tabId: 101 }, { tab: { id: 101 } }, () => {}), undefined, "content script cannot trigger injection");
+  let blockedInject = "unset";
+  await new Promise(r => onMessage({ type: "rme:injectTab", tabId: 102 }, {}, res => { blockedInject = res; r(); }));
+  assert.strictEqual(blockedInject, false, "non-injectable tabs are rejected");
 
   // 7. silent: true rme:learn caches hint without setting badge, tabState, or autoReload
   const reloadsBeforeSilent = reloads.length;
