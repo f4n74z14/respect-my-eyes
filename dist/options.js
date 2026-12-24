@@ -81,6 +81,19 @@
     // Fonts
     // -----------------------------------------------------------------------------------------------------------------
 
+    let installedFonts = [];
+    const FONT_MENU_LIMIT = 200;
+    const closeFontMenus = except => {
+        for (const picker of document.querySelectorAll(".font-picker.open")) {
+            if (picker !== except && picker._close) picker._close();
+        }
+    };
+    document.addEventListener("pointerdown", e => {
+        for (const picker of document.querySelectorAll(".font-picker.open")) {
+            if (!picker.contains(e.target) && picker._close) picker._close();
+        }
+    }, true);
+
     function renderBrowserStatus() {
         const ok = Boolean(bf && bf.available);
 
@@ -106,30 +119,121 @@
     }
 
     function renderFonts() {
+        closeFontMenus();
         $("fontRows").replaceChildren(...F.CATS.map(cat => {
             const label = F.CAT_LABEL[cat];
             const browserName = bf && bf.available ? bf[BROWSER_KEY[cat]] : "";
 
             const mode = select([["browser", `Browser (${browserName || "unavailable"})`], ["custom", "Custom"]], settings.fonts[cat].mode, { "aria-label": `${label} source` });
-            const input = el("input", "fade", null, { type: "text", list: "installed", placeholder: "Installed font name", value: settings.fonts[cat].custom, "aria-label": `Custom ${label} font` });
+            const modeField = el("span", "select-picker");
+            modeField.append(mode);
+
+            const picker = el("div", "font-picker fade");
+            const menuId = `fontMenu-${cat}`;
+            const input = el("input", "", null, {
+                type: "text", placeholder: "Installed font name", value: settings.fonts[cat].custom,
+                "aria-label": `Custom ${label} font`, autocomplete: "off", spellcheck: "false",
+                role: "combobox", "aria-autocomplete": "list", "aria-expanded": "false", "aria-controls": menuId
+            });
+            const toggle = el("button", "picker-btn", null, {
+                type: "button", "aria-label": `Choose installed ${label} font`, "aria-haspopup": "listbox", "aria-expanded": "false", title: "Choose installed font"
+            });
+            const menu = el("div", "font-menu", null, { id: menuId, role: "listbox", "aria-label": `Installed ${label} fonts`, hidden: "" });
+            picker.append(input, toggle, menu);
+
+            let shown = [], active = -1;
+            const matching = () => {
+                const q = F.norm(input.value);
+                return installedFonts.filter(name => !q || F.norm(name).includes(q)).slice(0, FONT_MENU_LIMIT);
+            };
+            const renderMenu = (all = false) => {
+                shown = all ? installedFonts.slice(0, FONT_MENU_LIMIT) : matching();
+                active = -1;
+                input.removeAttribute("aria-activedescendant");
+                menu.replaceChildren(...(shown.length
+                    ? shown.map((name, i) => {
+                        const opt = el("div", "font-option", name, { role: "option", id: `${menuId}-${i}`, "aria-selected": String(name === input.value) });
+                        opt.onmousedown = e => e.preventDefault();
+                        opt.onclick = () => choose(name);
+                        return opt;
+                    })
+                    : [el("div", "font-empty", "No matching fonts")]));
+            };
+            const setActive = idx => {
+                if (!shown.length) return;
+                active = (idx + shown.length) % shown.length;
+                for (let i = 0; i < menu.children.length; i++) menu.children[i].classList.toggle("active", i === active);
+                input.setAttribute("aria-activedescendant", `${menuId}-${active}`);
+                menu.children[active].scrollIntoView({ block: "nearest" });
+            };
+            const openMenu = (all = false) => {
+                if (input.disabled) return;
+                closeFontMenus(picker);
+                renderMenu(all);
+                menu.hidden = false;
+                picker.classList.add("open");
+                input.setAttribute("aria-expanded", "true");
+                toggle.setAttribute("aria-expanded", "true");
+            };
+            const closeMenu = () => {
+                menu.hidden = true;
+                picker.classList.remove("open");
+                input.setAttribute("aria-expanded", "false");
+                toggle.setAttribute("aria-expanded", "false");
+                input.removeAttribute("aria-activedescendant");
+                active = -1;
+            };
+            const choose = name => {
+                input.value = name;
+                settings.fonts[cat].custom = F.cleanFontName(name);
+                renderPreview();
+                saveNow();
+                closeMenu();
+                input.focus();
+            };
+            picker._close = closeMenu;
+            picker._refresh = () => { if (picker.classList.contains("open")) renderMenu(); };
 
             const sync = () => {
-                input.disabled = settings.fonts[cat].mode !== "custom";
-                input.classList.toggle("hide", input.disabled);
+                const custom = settings.fonts[cat].mode === "custom";
+                input.disabled = !custom;
+                picker.classList.toggle("hide", !custom);
+                if (!custom) closeMenu();
             };
             sync();
 
             mode.onchange = () => {
                 settings.fonts[cat].mode = mode.value;
                 sync();
-                if (!input.disabled) input.focus();
+                if (!input.disabled) { input.focus(); openMenu(true); }
                 renderPreview();
                 saveNow();
             };
-            input.oninput = () => { settings.fonts[cat].custom = F.cleanFontName(input.value); renderPreview(); save(); };
+            input.oninput = () => {
+                settings.fonts[cat].custom = F.cleanFontName(input.value);
+                renderPreview();
+                save();
+                if (menu.hidden) openMenu();
+                else renderMenu();
+            };
+            input.onclick = () => { if (menu.hidden) openMenu(); };
+            input.onkeydown = e => {
+                if (e.key === "ArrowDown") { e.preventDefault(); if (menu.hidden) openMenu(); else setActive(active + 1); }
+                else if (e.key === "ArrowUp") { e.preventDefault(); if (menu.hidden) openMenu(); else setActive(active - 1); }
+                else if (e.key === "Enter" && !menu.hidden && active >= 0) { e.preventDefault(); choose(shown[active]); }
+                else if (e.key === "Escape" && !menu.hidden) { e.preventDefault(); closeMenu(); }
+                else if (e.key === "Tab" && !menu.hidden) closeMenu();
+            };
+            toggle.onclick = () => {
+                if (menu.hidden) { input.focus(); openMenu(true); }
+                else closeMenu();
+            };
+            picker.addEventListener("focusout", e => {
+                if (!picker.contains(e.relatedTarget)) closeMenu();
+            });
 
             const row = el("div", "font-row");
-            row.append(el("span", "label", label), mode, input);
+            row.append(el("span", "label", label), modeField, picker);
             return row;
         }));
 
@@ -139,7 +243,9 @@
     async function loadInstalledFonts() {
         try {
             const list = await chrome.fontSettings.getFontList();
-            $("installed").replaceChildren(...list.map(f => el("option", "", null, { value: f.displayName || f.fontId })));
+            installedFonts = [...new Set(list.map(f => String((f && (f.displayName || f.fontId)) || "").trim()).filter(Boolean))]
+                .sort((a, b) => COLLATOR.compare(a, b));
+            for (const picker of document.querySelectorAll(".font-picker.open")) if (picker._refresh) picker._refresh();
         }
         catch { /* the API is optional */ }
     }
@@ -224,7 +330,9 @@
                 type: "button", title: "Remove", "aria-label": `Remove ${font.name}`
             });
 
-            row.append(el("span", "name", font.name, { title: font.name }), category, remove);
+            const categoryField = el("span", "select-picker");
+            categoryField.append(category);
+            row.append(el("span", "name", font.name, { title: font.name }), categoryField, remove);
             return row;
         });
 

@@ -40,7 +40,6 @@
         <div class="card">
             <div id="status"><span class="dot"></span><span id="bfStatus"></span></div>
             <div id="fontRows"></div>
-            <datalist id="installed"></datalist>
             <div class="preview" id="preview" aria-label="Preview"></div>
             <div class="card-footer">
                 <span class="hint">Browser font settings open in a separate tab.</span>
@@ -113,7 +112,7 @@
             <div class="list" id="manualList"></div>
             <form id="addForm" autocomplete="off">
                 <input type="text" id="newName" placeholder="Add a font, e.g. Gotham" aria-label="Font name" required>
-                <select id="newCat" aria-label="Category"></select>
+                <span class="select-picker"><select id="newCat" aria-label="Category"></select></span>
                 <button class="primary" type="submit">Add</button>
             </form>
             <details class="adv spaced">

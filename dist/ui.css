@@ -291,6 +291,26 @@ button.icon:focus-visible { background: color-mix(in srgb, var(--md-error) var(-
 button.danger:focus-visible { background: color-mix(in srgb, var(--md-error) var(--state-focus), transparent); }
 input[type=text], input[type=search] { width: 100%; }
 input[type=number] { width: 84px; }
+select { appearance: none; -webkit-appearance: none; cursor: pointer; padding-right: 42px; }
+.select-picker { position: relative; display: inline-block; vertical-align: middle; min-width: 0; max-width: 100%; }
+.select-picker select { display: block; margin: 0; }
+.select-picker::before {
+    content: ""; position: absolute; top: 50%; right: 4px; width: 32px; height: 32px; border-radius: 50%;
+    transform: translateY(-50%); background: transparent; pointer-events: none;
+    transition: background-color var(--effects-fast-dur) var(--effects-fast-ease);
+}
+.select-picker::after {
+    content: ""; position: absolute; top: 50%; right: 17px; width: 6px; height: 6px;
+    border-right: 1.7px solid var(--md-on-surface-variant); border-bottom: 1.7px solid var(--md-on-surface-variant);
+    transform: translateY(-50%) rotate(45deg); pointer-events: none;
+    transition: transform var(--spatial-fast-dur) var(--spatial-fast-ease), border-color var(--effects-fast-dur) var(--effects-fast-ease);
+}
+.select-picker:hover::before, .select-picker:focus-within::before {
+    background: color-mix(in srgb, var(--md-on-surface-variant) var(--state-hover), transparent);
+}
+.select-picker:hover::after { border-color: var(--md-on-surface); }
+.select-picker:focus-within::after { transform: translateY(-50%) rotate(-135deg); border-color: var(--md-primary); }
+.select-picker:has(select:disabled)::before, .select-picker:has(select:disabled)::after { opacity: .38; }
 textarea {
     width: 100%; resize: vertical;
     font-family: var(--font-mono); font-size: var(--md-sys-typescale-body-small-size);
@@ -498,7 +518,8 @@ details > summary:hover { opacity: .8; }
 .list-row:first-child { border-top: 0; }
 .list-row:hover { background: color-mix(in srgb, var(--md-primary) var(--state-hover), transparent); }
 .list-row .name { flex: 1; min-width: 0; }
-.list-row select { padding: 5px 10px; }
+.list-row select { padding: 5px 34px 5px 10px; }
+.list-row .select-picker { flex: none; }
 .list-row.flash { animation: flash 1s var(--effects-slow-ease); }
 .list-row.removing { animation: collapse var(--exit-dur) var(--exit-ease) forwards; }
 .empty {

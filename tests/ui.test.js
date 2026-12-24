@@ -58,6 +58,7 @@ async function page(file, { report, tabState, url = "https://site.test/", bf = B
       create: o => created.push(o.url),
       reload: async id => { await wait(20); events.push("reload:" + id); }
     },
+    fontSettings: { getFontList: async () => [{ displayName: "Arial" }, { displayName: "Georgia" }, { displayName: "Verdana" }] },
     ...(scripting ? { scripting } : {})
   };
   // load the scripts in the order the page lists them, like the browser does
@@ -99,6 +100,26 @@ const fonts = s => JSON.parse(JSON.stringify(s.rmeSettings.manualFonts));
   customInput.value = "Inter"; o.ev("input", customInput);
   assert.ok(rootStyle.getPropertyValue("--font-ui").includes('"Inter"'), "choosing a custom font changes the page at once");
   assert.ok(/local\("?Inter"?\)/.test(uiFacesText()), "UI @font-face alias updates to custom font");
+
+  // custom font picker dropdown (installed font list, filtering, mouse + keyboard selection)
+  const picker = o.$("fontRows").querySelector(".font-picker");
+  const menu = picker.querySelector(".font-menu");
+  customInput.value = ""; o.ev("input", customInput);
+  assert.ok(picker.classList.contains("open") && !menu.hidden, "custom font menu stays open while editing");
+  assert.deepStrictEqual([...menu.querySelectorAll(".font-option")].map(n => n.textContent), ["Arial", "Georgia", "Verdana"], "installed fonts populate dropdown");
+  customInput.value = "geo"; o.ev("input", customInput);
+  assert.deepStrictEqual([...menu.querySelectorAll(".font-option")].map(n => n.textContent), ["Georgia"], "typing filters installed fonts");
+  menu.querySelector(".font-option").click(); await wait(30);
+  assert.strictEqual(customInput.value, "Georgia", "choosing option fills custom font input");
+  assert.strictEqual(sharedStore.rmeSettings.fonts.sans.custom, "Georgia", "chosen font is saved");
+  assert.ok(rootStyle.getPropertyValue("--font-ui").includes('"Georgia"'), "chosen font applies to preview immediately");
+  customInput.value = ""; o.ev("input", customInput);
+  customInput.dispatchEvent(new o.w.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+  customInput.dispatchEvent(new o.w.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  assert.strictEqual(customInput.value, "Arial", "keyboard navigation selects the active installed font");
+  customInput.value = "Inter"; o.ev("input", customInput);
+  customInput.dispatchEvent(new o.w.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  assert.ok(menu.hidden, "Escape closes font menu");
 
   // filter
   o.$("filter").value = "poppins"; o.ev("input", o.$("filter"));
